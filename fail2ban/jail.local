@@ -1,0 +1,64 @@
+# edge-guard / fail2ban/jail.local
+# Drop into /etc/fail2ban/jail.local (and add /etc/fail2ban/jail.d/99-ufw.conf if
+# Debian's defaults-debian.conf overrides banaction to nftables).
+
+[DEFAULT]
+enabled  = false
+ignoreip = 127.0.0.1/8 ::1
+bantime  = 1h
+findtime = 10m
+maxretry = 5
+bantime.increment = true
+bantime.factor    = 2
+bantime.maxtime   = 30d
+banaction = ufw
+banaction_allports = ufw
+backend = systemd
+
+[sshd]
+enabled  = true
+port     = ssh
+maxretry = 3
+findtime = 10m
+bantime  = 4h
+
+# Pick EITHER edge-guard-lua (if using Lua) OR edge-guard-native (if using Nginx map):
+[edge-guard-scanner]
+enabled  = true
+port     = http,https
+filter   = edge-guard-lua
+logpath  = /var/log/nginx/error.log
+backend  = auto
+maxretry = 2
+findtime = 10m
+bantime  = 24h
+
+[nginx-limit-req]
+enabled  = true
+port     = http,https
+filter   = nginx-limit-req
+logpath  = /var/log/nginx/error.log
+backend  = auto
+maxretry = 10
+findtime = 2m
+bantime  = 1h
+
+[nginx-bad-request]
+enabled  = true
+port     = http,https
+filter   = nginx-bad-request
+logpath  = /var/log/nginx/access.log
+backend  = auto
+maxretry = 5
+findtime = 5m
+bantime  = 2h
+
+[recidive]
+enabled  = true
+filter   = recidive
+logpath  = /var/log/fail2ban.log
+backend  = auto
+banaction = ufw
+maxretry = 3
+findtime = 1d
+bantime  = 7d
