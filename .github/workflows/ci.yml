@@ -4,6 +4,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   verify:
     runs-on: ubuntu-latest
@@ -12,9 +15,32 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify fail2ban filter regexes
+      - name: Verify fail2ban filter regexes and config invariants
         run: python3 tests/test_filters.py
       - name: Check Lua syntax
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y lua5.4 >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y lua5.4 nginx fail2ban >/dev/null
           luac5.4 -p nginx/lua/scanner-trap.lua
+      - name: Validate Nginx hardening & native scanner-trap configs with nginx -t
+        run: |
+          sudo mkdir -p /tmp/eg-nginx/conf.d /var/log/nginx
+          sudo cp nginx/common/00-hardening.conf /tmp/eg-nginx/conf.d/00-hardening.conf
+          sudo cp nginx/native/01-scanner-trap.conf /tmp/eg-nginx/conf.d/01-scanner-trap.conf
+          sudo cp nginx/native/scanner-trap-snippet.conf /tmp/eg-nginx/scanner-trap-snippet.conf
+          cat <<'EOF' | sudo tee /tmp/eg-nginx/nginx.conf >/dev/null
+          events {}
+          http {
+            include /tmp/eg-nginx/conf.d/*.conf;
+            server {
+              listen 8080;
+              server_name test.example;
+              include /tmp/eg-nginx/scanner-trap-snippet.conf;
+              location / { return 200 "ok"; }
+            }
+          }
+          EOF
+          sudo nginx -t -c /tmp/eg-nginx/nginx.conf
+      - name: Validate fail2ban filters with live fail2ban-regex
+        run: |
+          printf '2026/12/26 04:52:27 [error] 4127#4127: *55 [lua] scanner-trap.lua:12: EDGE_GUARD_TRAP reason=secret_dotpath host=example.org method=GET uri=/.env, client: 198.51.100.42, server: example.org\n' > /tmp/lua.log
+          fail2ban-regex /tmp/lua.log fail2ban/filter.d/edge-guard-lua.conf | grep -q "1 matched"
