@@ -430,7 +430,7 @@ NGINX_COMBINED_RE = re.compile(
 )
 
 URL_HOST_PARAM_RE = re.compile(
-    r"(?:url|callback|target|webhook|dest|redirect|uri|host|feed|endpoint)=([^&\s]+)",
+    r"(?:url|cb|callback|target|webhook|dest|redirect|uri|host|feed|endpoint)=([^&\s]+)",
     re.IGNORECASE,
 )
 
@@ -799,6 +799,89 @@ def write_signed_feed(feed: dict[str, Any], feed_path: pathlib.Path, manifest_pa
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
+
+def send_miner_webhook(webhook_url: str, report: dict[str, Any], proposal_path: str, auto_applied: bool) -> bool:
+    """Sends a concise JSON notification compatible with Slack, Discord, and generic webhook receivers."""
+    if not webhook_url or not webhook_url.startswith(("http://", "https://")):
+        return False
+    host_name = os.uname().nodename if hasattr(os, "uname") else "edge-node"
+    sigs = report.get("proposed_signatures", [])
+    summary_lines = [
+        f"[edge-guard v2.0] {len(sigs)} new candidate signature(s) mined on `{host_name}` "
+        f"({'AUTO-APPLIED' if auto_applied else 'AWAITING APPROVAL'}):",
+    ]
+    for s in sigs[:10]:
+        summary_lines.append(f"- `{s['id']}` ({s['category']}, action=`{s['action']}`, weight={s['weight']}): `{s['pattern'][:90]}`")
+    if not auto_applied and proposal_path:
+        summary_lines.append(f"Approve with: `sudo edge-guard-ctl approve --proposals {proposal_path} --reload-nginx`")
+
+    msg_text = "\n".join(summary_lines)
+    payload = {
+        "text": msg_text,          # Slack & generic webhook compatibility
+        "content": msg_text,       # Discord webhook compatibility
+        "event": "edge_guard_signatures_proposed",
+        "host": host_name,
+        "auto_applied": auto_applied,
+        "proposal_path": proposal_path,
+        "proposed_signatures_count": len(sigs),
+        "ooda_burst_suspect_buckets": report.get("ooda_burst_suspect_buckets", []),
+    }
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        webhook_url,
+        data=body,
+        headers={"Content-Type": "application/json", "User-Agent": "edge-guard-ctl/2.0"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
+
+
+def merge_proposals_into_feed(
+    feed: dict[str, Any],
+    proposals: list[dict[str, Any]],
+    auto_mode_safe: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """
+    Merges verified proposed signatures into `feed`, deduplicating by pattern/target and
+    assigning monotonic non-colliding IDs. When `auto_mode_safe=True` (Mode 2 unattended),
+    mined URI rules are capped at weighted `score` (+40) instead of single-hit hard bans
+    to prevent attacker 404 signature-poisoning DoS.
+    """
+    updated = json.loads(json.dumps(feed))
+    existing_keys = {(s["target"], s["pattern"]) for s in updated["signatures"]}
+    existing_ids = {s["id"] for s in updated["signatures"]}
+    added = 0
+    seq = len(updated["signatures"]) + 201
+
+    for raw_sig in proposals:
+        sig = json.loads(json.dumps(raw_sig))
+        key = (sig["target"], sig["pattern"])
+        if key in existing_keys:
+            continue
+        while sig["id"] in existing_ids:
+            sig["id"] = f"EG-MINED-{seq}"
+            seq += 1
+        if auto_mode_safe and sig["target"] == "uri":
+            sig["action"] = "score"
+            sig["weight"] = min(int(sig.get("weight", 40)), 40)
+            sig["rationale"] = sig.get("rationale", "") + " [Mode-2 safe auto-mode: weighted score +40]"
+        updated["signatures"].append(sig)
+        existing_keys.add(key)
+        existing_ids.add(sig["id"])
+        added += 1
+
+    if added > 0:
+        updated["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        base_ver = updated["feed_version"].split("+mined")[0]
+        updated["feed_version"] = f"{base_ver}+mined.{int(time.time())}"
+        validate_feed_semantics(updated)
+    return updated, added
+
+
 # =====================================================================
 # CLI COMMAND HANDLERS
 # =====================================================================
@@ -832,12 +915,18 @@ def cmd_compile(args: argparse.Namespace) -> int:
 def cmd_mine(args: argparse.Namespace) -> int:
     feed_path = pathlib.Path(args.feed).resolve()
     manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else DEFAULT_MANIFEST
+    root_dir = pathlib.Path(args.root).resolve()
     feed = load_and_verify_feed(feed_path, manifest_path if manifest_path.exists() else None)
 
-    log_paths = [pathlib.Path(p).resolve() for p in (args.log or [])]
-    pcap_paths = [pathlib.Path(p).resolve() for p in (args.pcap or [])]
+    log_paths = [pathlib.Path(p).resolve() for p in (args.log or []) if pathlib.Path(p).exists()]
+    pcap_paths = [pathlib.Path(p).resolve() for p in (args.pcap or []) if pathlib.Path(p).exists()]
+    for pattern in (args.pcap_glob or []):
+        for gp in sorted(pathlib.Path("/").glob(pattern.lstrip("/")) if pattern.startswith("/") else pathlib.Path(".").glob(pattern)):
+            if gp.is_file():
+                pcap_paths.append(gp.resolve())
+
     if not log_paths and not pcap_paths:
-        raise ValidationError("Provide at least one --log <file> or --pcap <file> to mine.")
+        raise ValidationError("No existing --log or --pcap files found to mine.")
 
     report = mine_telemetry_and_propose_signatures(
         feed,
@@ -847,29 +936,109 @@ def cmd_mine(args: argparse.Namespace) -> int:
         min_distinct_ips=args.min_ips,
     )
 
+    out_proposal_str = ""
     if args.out_proposals:
         out_p = pathlib.Path(args.out_proposals).resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        out_proposal_str = str(out_p)
 
+    auto_applied = False
     if args.apply and report["proposed_signatures"]:
-        updated_feed = json.loads(json.dumps(feed))
-        updated_feed["signatures"].extend(report["proposed_signatures"])
-        updated_feed["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        base_ver = updated_feed["feed_version"].split("+mined")[0]
-        updated_feed["feed_version"] = f"{base_ver}+mined.{int(time.time())}"
-        validate_feed_semantics(updated_feed)
-        write_signed_feed(updated_feed, feed_path, manifest_path)
-        compile_nginx_native(updated_feed, ROOT)
-        compile_lua_tables(updated_feed, ROOT)
-        compile_firewall_and_coraza(updated_feed, ROOT)
-        report["applied_to_feed"] = updated_feed["feed_version"]
+        updated_feed, added_cnt = merge_proposals_into_feed(
+            feed,
+            report["proposed_signatures"],
+            auto_mode_safe=bool(args.auto_mode),
+        )
+        if added_cnt > 0:
+            with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
+                tf.write(json.dumps(updated_feed, indent=2).encode("utf-8") + b"\n")
+                staged_f = tf.name
+            try:
+                upd_ns = argparse.Namespace(
+                    source_feed=staged_f,
+                    source_manifest="",
+                    root=str(root_dir),
+                    reload_nginx=bool(args.reload_nginx),
+                )
+                rc = cmd_update(upd_ns, quiet=True)
+                if rc != 0:
+                    return rc
+                write_signed_feed(updated_feed, root_dir / "signatures" / "feed.json", root_dir / "signatures" / "manifest.json")
+                report["applied_to_feed"] = updated_feed["feed_version"]
+                report["signatures_added"] = added_cnt
+                auto_applied = True
+            finally:
+                pathlib.Path(staged_f).unlink(missing_ok=True)
+
+    webhook_url = args.webhook or os.environ.get("EG_MINER_WEBHOOK", "")
+    if webhook_url and report["proposed_signatures"]:
+        report["webhook_notified"] = send_miner_webhook(webhook_url, report, out_proposal_str, auto_applied)
 
     print(json.dumps(report, indent=2))
     return 0
 
 
-def cmd_update(args: argparse.Namespace) -> int:
+def cmd_approve(args: argparse.Namespace) -> int:
+    """
+    Mode 1 Human-in-the-Loop Approval Command:
+    Reads a staged proposal JSON produced by `edge-guard-miner.service` (optionally filtering specific `--id`s),
+    re-verifies every signature against negative fixtures and the <25ms ReDoS gate, signs `feed.json` +
+    `manifest.json`, compiles all 4 enforcement targets, and atomically reloads Nginx with rollback protection.
+    """
+    prop_path = pathlib.Path(args.proposals).resolve()
+    if not prop_path.exists():
+        raise ValidationError(f"Proposal file not found: {prop_path}")
+    prop_data = json.loads(prop_path.read_text(encoding="utf-8"))
+    candidates = prop_data.get("proposed_signatures", [])
+    if args.only_id:
+        wanted = set(args.only_id)
+        candidates = [s for s in candidates if s["id"] in wanted]
+    if not candidates:
+        print(json.dumps({"status": "noop", "reason": "no_matching_proposals_to_approve"}, indent=2))
+        return 0
+
+    root_dir = pathlib.Path(args.root).resolve()
+    feed_path = root_dir / "signatures" / "feed.json"
+    manifest_path = root_dir / "signatures" / "manifest.json"
+    feed = load_and_verify_feed(feed_path, manifest_path if manifest_path.exists() else None)
+
+    updated_feed, added_cnt = merge_proposals_into_feed(feed, candidates, auto_mode_safe=False)
+    if added_cnt == 0:
+        print(json.dumps({"status": "noop", "reason": "all_proposals_already_active"}, indent=2))
+        return 0
+
+    with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
+        tf.write(json.dumps(updated_feed, indent=2).encode("utf-8") + b"\n")
+        staged_f = tf.name
+    try:
+        upd_ns = argparse.Namespace(
+            source_feed=staged_f,
+            source_manifest="",
+            root=str(root_dir),
+            reload_nginx=bool(args.reload_nginx),
+        )
+        rc = cmd_update(upd_ns, quiet=True)
+        if rc != 0:
+            return rc
+        write_signed_feed(updated_feed, feed_path, manifest_path)
+    finally:
+        pathlib.Path(staged_f).unlink(missing_ok=True)
+
+    print(
+        json.dumps(
+            {
+                "status": "approved_and_applied",
+                "signatures_added": added_cnt,
+                "active_feed_version": updated_feed["feed_version"],
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_update(args: argparse.Namespace, quiet: bool = False) -> int:
     source_feed = args.source_feed
     source_manifest = args.source_manifest
     root_dir = pathlib.Path(args.root).resolve()
@@ -936,7 +1105,8 @@ def cmd_update(args: argparse.Namespace) -> int:
         "feed_sha256": hashlib.sha256((root_dir / "signatures" / "feed.json").read_bytes()).hexdigest(),
     }
     (state_dir / "active-state.json").write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
-    print(json.dumps({"status": "updated", **state_payload}, indent=2))
+    if not quiet:
+        print(json.dumps({"status": "updated", **state_payload}, indent=2))
     return 0
 
 
@@ -962,13 +1132,25 @@ def build_parser() -> argparse.ArgumentParser:
     c_mine = sub.add_parser("mine", help="Ingest Nginx logs and/or PCAP captures to auto-propose verified signatures")
     c_mine.add_argument("--feed", default=str(DEFAULT_FEED))
     c_mine.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_mine.add_argument("--root", default=str(ROOT))
     c_mine.add_argument("--log", action="append", help="Path to Nginx combined or JSON access log (repeatable)")
     c_mine.add_argument("--pcap", action="append", help="Path to libpcap .pcap packet capture (repeatable)")
+    c_mine.add_argument("--pcap-glob", action="append", help="Optional glob for rolling tcpdump ring-buffer PCAPs")
     c_mine.add_argument("--min-hits", type=int, default=3, help="Minimum 4xx probe count to propose URI/UA signature")
     c_mine.add_argument("--min-ips", type=int, default=1, help="Minimum distinct IPv4 /32 or IPv6 /64 buckets")
     c_mine.add_argument("--out-proposals", default="", help="Optional JSON file path to save proposed signatures")
+    c_mine.add_argument("--webhook", default="", help="Optional Slack/Discord/JSON webhook URL (or set EG_MINER_WEBHOOK)")
     c_mine.add_argument("--apply", action="store_true", help="Sign, merge into feed.json, and recompile all targets")
+    c_mine.add_argument("--auto-mode", action="store_true", help="Mode 2 unattended safety: cap mined URI rules to weighted score (+40) against 404 poisoning")
+    c_mine.add_argument("--reload-nginx", action="store_true", help="Validate nginx -t and reload Nginx when used with --apply")
     c_mine.set_defaults(func=cmd_mine)
+
+    c_app = sub.add_parser("approve", help="Approve & atomically apply staged proposals from edge-guard-miner")
+    c_app.add_argument("--proposals", default="/var/lib/edge-guard/proposals/proposals-latest.json", help="Path to staged proposals JSON")
+    c_app.add_argument("--only-id", action="append", help="Optional specific signature ID(s) to approve")
+    c_app.add_argument("--root", default=str(ROOT))
+    c_app.add_argument("--reload-nginx", action="store_true", help="Run nginx -t and graceful nginx -s reload")
+    c_app.set_defaults(func=cmd_approve)
 
     c_upd = sub.add_parser("update", help="Atomically verify, stage, compile, and reload rules with rollback")
     c_upd.add_argument("--source-feed", required=True)

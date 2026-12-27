@@ -298,7 +298,119 @@ def test_ipv6_64_normalization_and_7_agent_benchmark() -> None:
     assert bench["campaign_containment_rate"]["edge_guard_v2_behavioral"] == "7/7"
 
 
+
+
+def test_mode1_approve_and_mode2_auto_anti_poisoning() -> None:
+    import shutil
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        sandbox_root = tdir / "eg_root"
+        shutil.copytree(ROOT / "signatures", sandbox_root / "signatures")
+        shutil.copytree(ROOT / "nginx", sandbox_root / "nginx")
+        shutil.copytree(ROOT / "firewall", sandbox_root / "firewall")
+        shutil.copytree(ROOT / "coraza", sandbox_root / "coraza")
+
+        log_file = tdir / "live_access.log"
+        prop_file = tdir / "proposals-latest.json"
+        lines = [
+            f'198.51.100.21{i%2} - - [27/Dec/2026:20:10:0{i} +0000] "GET /_debug/v2-ai-config.json?cb=http://p{i}.shadow-oast-27.net/x HTTP/2.0" 404 140 "-" "stealth-agent-x/1.2"'
+            for i in range(6)
+        ]
+        log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # --- MODE 1: Stage proposals without modifying active feed, then run `approve` ---
+        orig_sig_count = len(json.loads((sandbox_root / "signatures/feed.json").read_text())["signatures"])
+        r_stage = run_ctl(
+            "mine",
+            "--root", str(sandbox_root),
+            "--feed", str(sandbox_root / "signatures/feed.json"),
+            "--manifest", str(sandbox_root / "signatures/manifest.json"),
+            "--log", str(log_file),
+            "--min-hits", "3",
+            "--min-ips", "2",
+            "--out-proposals", str(prop_file),
+        )
+        assert r_stage.returncode == 0, f"Mode 1 stage failed: {r_stage.stderr}"
+        assert len(json.loads((sandbox_root / "signatures/feed.json").read_text())["signatures"]) == orig_sig_count
+
+        # Operator runs 1-command `approve`
+        r_app = run_ctl("approve", "--root", str(sandbox_root), "--proposals", str(prop_file))
+        assert r_app.returncode == 0, f"Approve failed: {r_app.stderr}"
+        app_out = json.loads(r_app.stdout)
+        assert app_out["status"] == "approved_and_applied"
+        assert app_out["signatures_added"] == 3
+
+        # Re-running `approve` on the same file must be an idempotent `noop` (zero duplicate rules!)
+        r_app2 = run_ctl("approve", "--root", str(sandbox_root), "--proposals", str(prop_file))
+        assert r_app2.returncode == 0
+        assert json.loads(r_app2.stdout)["status"] == "noop"
+
+        # --- MODE 2: Unattended `--apply --auto-mode` must cap mined URI rules at `action="score"` (+40) ---
+        sandbox_root2 = tdir / "eg_root_auto"
+        shutil.copytree(ROOT / "signatures", sandbox_root2 / "signatures")
+        shutil.copytree(ROOT / "nginx", sandbox_root2 / "nginx")
+        shutil.copytree(ROOT / "firewall", sandbox_root2 / "firewall")
+        shutil.copytree(ROOT / "coraza", sandbox_root2 / "coraza")
+
+        r_auto = run_ctl(
+            "mine",
+            "--root", str(sandbox_root2),
+            "--feed", str(sandbox_root2 / "signatures/feed.json"),
+            "--manifest", str(sandbox_root2 / "signatures/manifest.json"),
+            "--log", str(log_file),
+            "--min-hits", "3",
+            "--min-ips", "2",
+            "--apply",
+            "--auto-mode",
+        )
+        assert r_auto.returncode == 0, f"Mode 2 auto-apply failed: {r_auto.stderr}"
+        auto_feed = json.loads((sandbox_root2 / "signatures/feed.json").read_text())
+        mined_uri_rules = [s for s in auto_feed["signatures"] if s["category"] == "mined_recon_path"]
+        assert len(mined_uri_rules) == 1
+        assert mined_uri_rules[0]["action"] == "score" and mined_uri_rules[0]["weight"] == 40
+
+        # Verify webhook notification payload format (Slack `text` + Discord `content` + `approve` hint)
+        import http.server
+        received = []
+        class HookHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a): pass
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length", "0"))
+                received.append(json.loads(self.rfile.read(ln).decode("utf-8")))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                hport = s.getsockname()[1]
+            hsrv = http.server.HTTPServer(("127.0.0.1", hport), HookHandler)
+            hth = threading.Thread(target=hsrv.handle_request, daemon=True)
+            hth.start()
+            r_wh = run_ctl(
+                "mine",
+                "--root", str(ROOT),
+                "--log", str(log_file),
+                "--min-hits", "3",
+                "--min-ips", "2",
+                "--out-proposals", str(prop_file),
+                "--webhook", f"http://127.0.0.1:{hport}/hook",
+            )
+            assert r_wh.returncode == 0
+            wh_out = json.loads(r_wh.stdout)
+            assert wh_out["webhook_notified"] is True
+            assert len(received) == 1
+            assert "AWAITING APPROVAL" in received[0]["text"]
+            assert "edge-guard-ctl approve" in received[0]["content"]
+            hsrv.server_close()
+        except PermissionError:
+            pass
+
+
 if __name__ == "__main__":
+    test_mode1_approve_and_mode2_auto_anti_poisoning()
     test_compiler_and_rollback()
     test_pcap_and_nginx_log_signature_mining()
     test_interactive_mcp_and_graphql_decoy_microservice()

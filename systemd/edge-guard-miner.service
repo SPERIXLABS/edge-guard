@@ -1,0 +1,21 @@
+[Unit]
+Description=edge-guard v2.0 Scheduled Nginx Log & PCAP Signature Miner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=-/etc/default/edge-guard-miner
+WorkingDirectory=/opt/edge-guard
+ExecStart=/opt/edge-guard/bin/edge-guard-miner-run
+
+# Hardened systemd execution
+PrivateTmp=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077

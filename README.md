@@ -87,20 +87,28 @@ sudo install -m 644 fail2ban/filter.d/edge-guard-native.conf /etc/fail2ban/filte
 sudo nginx -t && sudo systemctl reload nginx && sudo systemctl restart fail2ban
 ```
 
-### 3. Mine Live PCAPs & Nginx Logs to Auto-Propose Signatures
+### 3. Scheduled Server-Side Log & PCAP Signature Mining (`edge-guard-miner.timer`)
+
+Enable the hardened 6-hour on-server miner in either **Mode 1 (`stage`, recommended human-approved default)** or **Mode 2 (`auto`, hands-off autonomous scoring + OAST/UA banning)**:
+
 ```bash
-# Dry-run: inspect proposed OAST, URI, and UA signatures + OODA burst suspects
+# Install the scheduled miner + config (chmod 600 protects your Slack/Discord webhook URL)
+sudo install -m 755 bin/edge-guard-miner-run /opt/edge-guard/bin/edge-guard-miner-run
+sudo install -m 600 systemd/edge-guard-miner.env.example /etc/default/edge-guard-miner
+sudo install -m 644 systemd/edge-guard-miner.service /etc/systemd/system/edge-guard-miner.service
+sudo install -m 644 systemd/edge-guard-miner.timer /etc/systemd/system/edge-guard-miner.timer
+sudo systemctl daemon-reload && sudo systemctl enable --now edge-guard-miner.timer
+
+# Mode 1 (EG_MINER_MODE=stage): review & approve staged proposals in one command:
+sudo /opt/edge-guard/bin/edge-guard-ctl approve \
+  --proposals /var/lib/edge-guard/proposals/proposals-latest.json \
+  --reload-nginx
+
+# Or run an ad-hoc manual scan across Nginx logs + raw tcpdump PCAPs:
 python3 bin/edge-guard-ctl mine \
   --log /var/log/nginx/access.log \
   --pcap /var/captures/edge-ingress.pcap \
   --out-proposals state/proposed-signatures.json
-
-# Sign, merge into signatures/feed.json, and recompile all Nginx/Lua/Coraza/nftables targets:
-python3 bin/edge-guard-ctl mine --log /var/log/nginx/access.log --apply
-sudo python3 bin/edge-guard-ctl update \
-  --source-feed signatures/feed.json \
-  --source-manifest signatures/manifest.json \
-  --reload-nginx
 ```
 
 ## License

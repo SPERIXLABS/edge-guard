@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# edge-guard v2.0 — Server-Side Scheduled Log & PCAP Signature Miner Runner
+# Invoked automatically by systemd/edge-guard-miner.timer.
+# Controlled via /etc/default/edge-guard-miner (defaults to Mode 1: safe human-reviewed staging).
+
+EG_ROOT="${EG_ROOT:-/opt/edge-guard}"
+EG_NGINX_LOG="${EG_NGINX_LOG:-/var/log/nginx/access.log}"
+EG_PCAP_GLOB="${EG_PCAP_GLOB:-/var/captures/edge-*.pcap}"
+EG_PROPOSAL_DIR="${EG_PROPOSAL_DIR:-/var/lib/edge-guard/proposals}"
+EG_MIN_HITS="${EG_MIN_HITS:-5}"
+EG_MIN_IPS="${EG_MIN_IPS:-2}"
+EG_MINER_MODE="${EG_MINER_MODE:-stage}"   # "stage" (Mode 1 human approval) or "auto" (Mode 2 autonomous safe-score apply)
+EG_MINER_WEBHOOK="${EG_MINER_WEBHOOK:-}"
+
+mkdir -p "${EG_PROPOSAL_DIR}"
+TS="$(date -u +%Y%m%dT%H%M%SZ)"
+OUT_FILE="${EG_PROPOSAL_DIR}/proposals-${TS}.json"
+LATEST_LINK="${EG_PROPOSAL_DIR}/proposals-latest.json"
+
+ARGS=(
+  mine
+  --root "${EG_ROOT}"
+  --feed "${EG_ROOT}/signatures/feed.json"
+  --manifest "${EG_ROOT}/signatures/manifest.json"
+  --log "${EG_NGINX_LOG}"
+  --pcap-glob "${EG_PCAP_GLOB}"
+  --min-hits "${EG_MIN_HITS}"
+  --min-ips "${EG_MIN_IPS}"
+  --out-proposals "${OUT_FILE}"
+)
+
+if [[ -n "${EG_MINER_WEBHOOK}" ]]; then
+  ARGS+=(--webhook "${EG_MINER_WEBHOOK}")
+fi
+
+if [[ "${EG_MINER_MODE}" == "auto" ]]; then
+  ARGS+=(--apply --auto-mode --reload-nginx)
+fi
+
+/usr/bin/python3 "${EG_ROOT}/bin/edge-guard-ctl" "${ARGS[@]}"
+ln -sfn "${OUT_FILE}" "${LATEST_LINK}"

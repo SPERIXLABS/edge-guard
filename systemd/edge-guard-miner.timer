@@ -1,0 +1,10 @@
+[Unit]
+Description=Run edge-guard v2.0 log & PCAP signature miner every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 02/6:30:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
