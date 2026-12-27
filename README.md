@@ -6,65 +6,101 @@
   </picture>
 </p>
 
-# edge-guard
+# edge-guard v2.0
 
-Production Linux & Nginx edge hardening suite by **[SPERIXLABS LTD](https://sperixlabs.org)**—turning passive `404` scanner responses into explicit-tag firewall auto-banning that reduces false-positive ban risk versus broad 404 regexes, hardened `systemd` sandboxing, and kernel `sysctl` defense-in-depth.
+Production Linux, Nginx, OpenResty & Counter-AI Deception Hardening Suite by **[SPERIXLABS LTD](https://sperixlabs.org)** — upgrading passive `404` scanner handling into **multi-signal autonomous AI agent detection**, **interactive MCP & GraphQL canary deception**, **live PCAP & Nginx log signature auto-proposal**, **IPv6 `/64` `nftables`/`ufw` quarantine**, hardened `systemd` sandboxing, and kernel `sysctl` defense-in-depth.
 
 > [!WARNING]
 > **Safe Defaults Before Enabling:** Add your admin/VPN IPs to `ignoreip` in `/etc/fail2ban/jail.local` and validate filter matches with `fail2ban-regex` before starting jails on a live host so you do not lock yourself out.
 
-## Why `edge-guard`?
+## What's New in `edge-guard` v2.0 (Zero-Breakage Upgrade)
 
-Standard Nginx setups either ignore vulnerability scanners (`404`) or rely on brittle generic `404` `fail2ban` jails that accidentally ban legitimate users on broken links. `edge-guard` cleanly separates **unmistakable hostile probes** from normal traffic:
+`edge-guard` v2.0 is **100% backward-compatible** with v1.x Nginx snippets, log formats, and `fail2ban` filters (`edge-guard-lua` and `edge-guard-native`), while closing the evasion gaps exploited by 2026 autonomous LLM hacking harnesses (**ARTEX**, **ARTEX-Ultra**, **Decepticon**, **Plumb**, **Strix**, **Shannon**, and **REA**):
 
-1. **Zero-false-positive `.well-known/` allowlist:** Explicitly permits `/.well-known/acme-challenge/`, `/.well-known/security.txt`, `/.well-known/openpgpkey/`, and `/.well-known/mta-sts.txt` before evaluating secret/dotfile rules.
-2. **Two drop-in Nginx modes:**
-   - **Lua mode (`nginx/lua/scanner-trap.lua`):** 3-pass URL-decoding (`%252e%252e`, `%2eenv`), case-insensitive secret/VCS/CMS/exploit/payload/scanner-UA matching, unspoofable `EDGE_GUARD_TRAP` error-log telemetry, instant `444` drop (`405` on `TRACE`/`TRACK`/`CONNECT`).
-   - **Native Nginx `map` mode (`nginx/native/`):** Zero extra modules required; writes dedicated `/var/log/nginx/scanner-traps.log` via conditional logging (`if=$eg_is_trap`) and drops with `444`.
-3. **Progressive UFW `fail2ban` + `recidive` (`fail2ban/`):**
-   - `2` trap hits in `10m` → **24h UFW ban**, doubling progressively up to **30 days**.
-   - `3` bans in `24h` across SSH or Nginx → **7-day all-port UFW ban** (`[recidive]`).
-4. **Systemd Sandboxing (`systemd/hardened-service-preset.conf`):** Hardened unit drop-in taking typical services from `9.0 UNSAFE` down to `~2.0 OK` in `systemd-analyze security`.
-5. **Kernel `sysctl` baseline (`sysctl/99-edge-guard.conf`):** `kptr_restrict=2`, `yama.ptrace_scope=1`, `tcp_rfc1337=1`, `protected_fifos/regular=2`, IPv4/IPv6 redirect & RA rejection.
+1. **Signed Multi-Target Signature Compiler (`bin/edge-guard-ctl`):**
+   - Compiles `signatures/feed.json` (verified via detached SHA-256 + HMAC-SHA256 `signatures/manifest.json`, positive/negative fixtures, and a `<25ms` ReDoS budget) deterministically into **Nginx Native `map` configs**, **OpenResty/Lua tables**, **Coraza/ModSecurity `SecRule`s (`994000–994999`)**, and **`nftables` IPv4 `/32` + IPv6 `/64` interval sets**.
+   - Automatic 6-hour signature verification, `nginx -t` gate, graceful reload, and instant rollback via `systemd/edge-guard-update.timer`.
+2. **Counter-AI Behavioral & IPv6 `/64` Detection (`nginx/lua/scanner-trap.lua`):**
+   - Catches `artex-enrich/1.0`, `norma/0.4`, `katana`, `caido`, AI repo manifests (`/AGENTS.md`, `/CLAUDE.md`, `/.cursorrules`, `/.well-known/mcp.json`), OAST verification callbacks (`interact.sh`, `oast.*`, `webhook.site`, `sslip.io`), ChatML `<|im_start|>` smuggling, `{{7*7}}` SSTI, JWT `alg:none`, `__proto__`, and Python `gASV` pickle payloads.
+   - Correlates weighted recon signals (`/openapi.json` `+30`, `.js.map` Wakaru sweeps `+35`, JA4 watch hashes `+35`, and `25s` OODA-loop `4xx` bursts `+45`) across RFC 5952-expanded **IPv6 `/64` prefixes** so single legitimate developer `/openapi.json` or DevTools `.js.map` reads never ban, while proxy-rotating agents (`Strix`, `ARTEX-Ultra`) are contained immediately.
+3. **Interactive MCP & GraphQL Decoy Microservice (`decoy/mcp_graphql_decoy.py`):**
+   - Lightweight zero-dependency Python daemon (`127.0.0.1:8799`, SQLite WAL + JSONL) implementing Model Context Protocol (`2025-06-18` JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call` on `/mcp`), GraphQL `__schema` introspection (`/internal/graphql`), and functional developer-portal decoys (`/portal/api/client-register`).
+   - Evades `ARTEX-Ultra`'s static honeypot classifier, dispenses session-bound HMAC-SHA256 canary tokens (`eg_pat_...`, `AKIAEG...`), and fires `CRITICAL` `CANARY_TOKEN_REPLAYED` alerts (including cross-IP proxy-rotation attribution) the moment an agent reuses a stolen token.
+4. **Live PCAP & Nginx Log Signature Miner (`edge-guard-ctl mine`):**
+   - Ingests live/rotated Nginx combined or JSON logs (`--log`) and raw `.pcap` captures (`--pcap`, supporting IPv4/IPv6 Ethernet & Linux SLL HTTP streams) to cluster unblocked `4xx` OODA bursts, extract novel OAST callback domains, and auto-propose negative-fixture-verified signatures.
+
+## Benchmark: v1.0 Baseline vs. v2.0 Counter-AI Suite
+
+Verified via `python3 tests/evaluate_offensive_agents.py` across **36 multi-stage offensive AI events** and **10 benign production checks** (ACME HTTP-01, `security.txt`, single `/openapi.json` & `/graphql` queries, Slack webhooks, valid RS256 JWT, and single DevTools `.js.map`):
+
+| Metric | `edge-guard` v1.0 | `edge-guard` v2.0 (Nginx Native) | `edge-guard` v2.0 (Lua Behavioral + `/64` `nftables`) |
+| :--- | ---: | ---: | ---: |
+| **Per-Request Attack Detection Rate** | 2.8% | 44.4% | **86.1%** |
+| **Full Campaign Containment (7 AI Harnesses)** | 1/7 | **7/7** | **7/7** |
+| **False Positives on Benign Developer/API Traffic** | 0 | **0** | **0** |
 
 ## Quick Start
 
-### Option A — Nginx with `ngx_http_lua_module`
+### 1. Compile & Verify Signatures
+```bash
+python3 bin/edge-guard-ctl compile
+python3 tests/test_filters.py
+python3 tests/test_v2_suite.py
+```
+
+### 2. Deploy Nginx (Lua Behavioral or Standard Native Mode)
+
+#### Option A — Nginx / OpenResty with `ngx_http_lua_module`
 ```bash
 sudo install -m 644 nginx/common/00-hardening.conf /etc/nginx/conf.d/00-hardening.conf
 sudo install -d /etc/nginx/lua
+sudo install -m 644 nginx/lua/eg_signatures.lua /etc/nginx/lua/eg_signatures.lua
 sudo install -m 644 nginx/lua/scanner-trap.lua /etc/nginx/lua/scanner-trap.lua
-# Add inside http {} in /etc/nginx/nginx.conf:
+sudo install -m 644 nginx/lua/eg_log_hook.lua /etc/nginx/lua/eg_log_hook.lua
+# Inside http {} in /etc/nginx/nginx.conf:
+#   lua_shared_dict eg_scores 32m;
+#   lua_package_path "/etc/nginx/lua/?.lua;;";
 #   access_by_lua_file /etc/nginx/lua/scanner-trap.lua;
+#   log_by_lua_file /etc/nginx/lua/eg_log_hook.lua;
 sudo install -m 644 fail2ban/filter.d/edge-guard-lua.conf /etc/fail2ban/filter.d/edge-guard-lua.conf
+sudo install -m 755 bin/edge-guard-ban-helper /usr/local/bin/edge-guard-ban-helper
+sudo install -m 644 fail2ban/action.d/edge-guard-ip64.conf /etc/fail2ban/action.d/edge-guard-ip64.conf
 sudo install -m 644 fail2ban/jail.local /etc/fail2ban/jail.local
-# Edit ignoreip in /etc/fail2ban/jail.local to include your admin/VPN IPs!
 sudo nginx -t && sudo systemctl reload nginx && sudo systemctl restart fail2ban
 ```
 
-### Option B — Standard Nginx (No Lua Required)
+#### Option B — Standard Nginx (No Lua Required) + Optional Interactive MCP/GraphQL Decoy
 ```bash
 sudo install -m 644 nginx/common/00-hardening.conf /etc/nginx/conf.d/00-hardening.conf
 sudo install -m 644 nginx/native/01-scanner-trap.conf /etc/nginx/conf.d/01-scanner-trap.conf
 sudo install -m 644 nginx/native/scanner-trap-snippet.conf /etc/nginx/snippets/scanner-trap.conf
-# Add inside each enabled server {} block:
+sudo install -m 644 nginx/native/decoy-proxy-snippet.conf /etc/nginx/snippets/decoy-proxy.conf
+# Start the local read-only MCP & GraphQL decoy service on 127.0.0.1:8799:
+sudo install -d -o www-data -g www-data /var/lib/edge-guard /var/log/edge-guard
+sudo install -m 644 systemd/edge-guard-decoy.service /etc/systemd/system/edge-guard-decoy.service
+sudo systemctl daemon-reload && sudo systemctl enable --now edge-guard-decoy.service
+# Inside each enabled server {} block:
+#   include /etc/nginx/snippets/decoy-proxy.conf;
 #   include /etc/nginx/snippets/scanner-trap.conf;
 sudo touch /var/log/nginx/scanner-traps.log && sudo chown www-data:adm /var/log/nginx/scanner-traps.log
 sudo install -m 644 fail2ban/filter.d/edge-guard-native.conf /etc/fail2ban/filter.d/edge-guard-native.conf
-# Set filter = edge-guard-native and logpath = /var/log/nginx/scanner-traps.log in /etc/fail2ban/jail.local
 sudo nginx -t && sudo systemctl reload nginx && sudo systemctl restart fail2ban
 ```
 
-## Verification
-
+### 3. Mine Live PCAPs & Nginx Logs to Auto-Propose Signatures
 ```bash
-python3 tests/test_filters.py
-```
+# Dry-run: inspect proposed OAST, URI, and UA signatures + OODA burst suspects
+python3 bin/edge-guard-ctl mine \
+  --log /var/log/nginx/access.log \
+  --pcap /var/captures/edge-ingress.pcap \
+  --out-proposals state/proposed-signatures.json
 
-On a live server, verify your filter against real log lines before relying on it:
-```bash
-sudo fail2ban-regex /var/log/nginx/scanner-traps.log /etc/fail2ban/filter.d/edge-guard-native.conf
-sudo fail2ban-client status edge-guard-scanner
+# Sign, merge into signatures/feed.json, and recompile all Nginx/Lua/Coraza/nftables targets:
+python3 bin/edge-guard-ctl mine --log /var/log/nginx/access.log --apply
+sudo python3 bin/edge-guard-ctl update \
+  --source-feed signatures/feed.json \
+  --source-manifest signatures/manifest.json \
+  --reload-nginx
 ```
 
 ## License

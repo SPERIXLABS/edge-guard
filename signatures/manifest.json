@@ -1,0 +1,9 @@
+{
+  "channel": "stable",
+  "feed_version": "2026.12.27-v2.0",
+  "updated_at": "2026-12-27T20:05:00Z",
+  "feed_file": "feed.json",
+  "sha256": "7c4d75b85d664f1748a466ffd300485c014d75f08b2c0e41793bddbfc825f897",
+  "hmac_key_id": "sperixlabs-edge-guard-v2",
+  "hmac_sha256": "d35f7e5b4872103d4f4ac3d3cf47d82419cb55ca4516ab5067c63fcac70e26a0"
+}

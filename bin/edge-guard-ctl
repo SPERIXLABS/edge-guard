@@ -1,0 +1,994 @@
+#!/usr/bin/env python3
+"""
+edge-guard-ctl — v2.0 Counter-AI Signature Compiler, Live PCAP/Nginx Log Miner, & Zero-Downtime Updater.
+
+Subcommands:
+  - `compile`     : Verify `signatures/feed.json` (SHA-256, HMAC, fixtures, <25ms ReDoS gate) and compile:
+                      * `nginx/native/01-scanner-trap.conf` + `nginx/native/scanner-trap-snippet.conf` (100% v1 drop-in compatible!)
+                      * `nginx/lua/eg_signatures.lua` (OpenResty / Lua behavioral & decoy tables)
+                      * `firewall/edge-guard.nft` (nftables IPv4 /32 + IPv6 /64 interval+timeout sets)
+                      * `coraza/edge-guard-coraza.conf` (ModSecurity / Coraza SecRules 994000-994999)
+  - `validate`    : Run cryptographic, fixture, and ReDoS checks without writing files.
+  - `update`      : Atomically stage, validate, compile, run `nginx -t`, reload, or rollback on failure.
+  - `mine`        : Ingest live/archived Nginx access/error/JSON logs and raw `.pcap` captures (classic libpcap
+                    LE/BE + microsecond/nanosecond magic, Ethernet/Linux SLL, IPv4/IPv6 + TCP HTTP payloads)
+                    to detect OODA bursts, unknown OAST domains, and unblocked probe paths, and auto-propose
+                    negative-fixture-validated & ReDoS-checked candidate signatures!
+  - `normalize-ip`: Normalize IPv4 (/32) or IPv6 (/64) ban targets for nftables/UFW.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import pathlib
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import urllib.request
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DEFAULT_FEED = ROOT / "signatures" / "feed.json"
+DEFAULT_MANIFEST = ROOT / "signatures" / "manifest.json"
+DEFAULT_HMAC_KEY = os.environ.get("EG_FEED_HMAC_KEY", "sperixlabs-edge-guard-default-verify-key-2026")
+
+NESTED_QUANTIFIER_RE = re.compile(r"\((?:[^()\\]|\\.)*[+*](?:[^()\\]|\\.)*\)[+{]")
+
+# Protected production routes that `mine` will NEVER propose blocking (zero false-positive guardrail)
+PROTECTED_BENIGN_PATHS = (
+    "/",
+    "/index.html",
+    "/robots.txt",
+    "/sitemap.xml",
+    "/favicon.ico",
+    "/health",
+    "/healthz",
+    "/readyz",
+    "/.well-known/acme-challenge/test-token",
+    "/.well-known/security.txt",
+    "/.well-known/mta-sts.txt",
+    "/.well-known/openpgpkey/hu/test",
+    "/graphql",
+    "/openapi.json",
+    "/swagger",
+    "/swagger.json",
+    "/api-docs",
+    "/redoc",
+    "/docs/my.env-guide",
+    "/api/v1/users",
+    "/api/v1/profile",
+    "/login",
+    "/dashboard",
+)
+
+KNOWN_SAFE_WEBHOOK_HOSTS = {
+    "hooks.slack.com",
+    "discord.com",
+    "discordapp.com",
+    "api.github.com",
+    "api.stripe.com",
+    "sperixlabs.org",
+    "localhost",
+    "127.0.0.1",
+}
+
+
+class ValidationError(RuntimeError):
+    pass
+
+
+def load_and_verify_feed(feed_path: pathlib.Path, manifest_path: pathlib.Path | None = None) -> dict[str, Any]:
+    raw = feed_path.read_bytes()
+    if manifest_path and manifest_path.exists():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        actual_sha = hashlib.sha256(raw).hexdigest()
+        if actual_sha != manifest.get("sha256"):
+            raise ValidationError(
+                f"SHA-256 mismatch on {feed_path}: expected {manifest.get('sha256')}, got {actual_sha}"
+            )
+        expected_hmac = manifest.get("hmac_sha256")
+        if expected_hmac:
+            calc_hmac = hmac.new(DEFAULT_HMAC_KEY.encode("utf-8"), raw, hashlib.sha256).hexdigest()
+            if not hmac.compare_digest(calc_hmac, expected_hmac):
+                raise ValidationError("HMAC-SHA256 signature verification failed for feed.")
+    data = json.loads(raw.decode("utf-8"))
+    validate_feed_semantics(data)
+    return data
+
+
+def check_regex_safety(sid: str, pat: str, pos_fixtures: list[str], neg_fixtures: list[str]) -> float:
+    if NESTED_QUANTIFIER_RE.search(pat):
+        raise ValidationError(f"Signature {sid} contains nested quantifier risking ReDoS: {pat}")
+    try:
+        rx = re.compile(pat, re.IGNORECASE)
+    except re.error as exc:
+        raise ValidationError(f"Signature {sid} failed regex compile: {exc}") from exc
+
+    if not pos_fixtures or not neg_fixtures:
+        raise ValidationError(f"Signature {sid} must define non-empty positive_fixtures and negative_fixtures.")
+
+    for pos in pos_fixtures:
+        if not rx.search(pos):
+            raise ValidationError(f"Signature {sid} missed positive fixture: {pos!r}")
+
+    for neg in neg_fixtures:
+        if rx.search(neg):
+            raise ValidationError(f"Signature {sid} false-positive on negative fixture: {neg!r}")
+
+    adversarial_inputs = [
+        "/" + ("a" * 8192) + ".js",
+        "/api/v1/webhook?target=" + ("sub." * 512) + "example.com",
+        "Mozilla/5.0 (" + ("X11; " * 600) + ")",
+        "/search?q=" + ("union " * 400) + "from",
+    ]
+    max_ms = 0.0
+    for adv in adversarial_inputs:
+        t0 = time.perf_counter()
+        rx.search(adv)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        max_ms = max(max_ms, elapsed_ms)
+        if elapsed_ms > 25.0:
+            raise ValidationError(f"Signature {sid} exceeded 25ms ReDoS budget ({elapsed_ms:.2f}ms)")
+    return max_ms
+
+
+def validate_feed_semantics(feed: dict[str, Any]) -> dict[str, Any]:
+    required_top = {"schema_version", "feed_version", "exempt_paths", "signatures", "behavioral_policy"}
+    missing = required_top - set(feed.keys())
+    if missing:
+        raise ValidationError(f"Feed missing required keys: {sorted(missing)}")
+
+    seen_ids: set[str] = set()
+    total_pos = 0
+    total_neg = 0
+    max_redos_ms = 0.0
+
+    for sig in feed["signatures"]:
+        sid = sig["id"]
+        if sid in seen_ids:
+            raise ValidationError(f"Duplicate signature ID: {sid}")
+        seen_ids.add(sid)
+
+        ms = check_regex_safety(sid, sig["pattern"], sig.get("positive_fixtures", []), sig.get("negative_fixtures", []))
+        max_redos_ms = max(max_redos_ms, ms)
+        total_pos += len(sig["positive_fixtures"])
+        total_neg += len(sig["negative_fixtures"])
+
+    return {
+        "signature_count": len(seen_ids),
+        "positive_fixtures_verified": total_pos,
+        "negative_fixtures_verified": total_neg,
+        "max_redos_ms": round(max_redos_ms, 3),
+    }
+
+
+def _nginx_escape_dq(pattern: str) -> str:
+    return pattern.replace('"', '\\"')
+
+
+def compile_nginx_native(feed: dict[str, Any], root_dir: pathlib.Path) -> None:
+    """
+    Compiles `nginx/native/01-scanner-trap.conf` and `nginx/native/scanner-trap-snippet.conf`
+    preserving 100% backward compatibility with edge-guard v1 variable names, log_format,
+    Fail2ban `edge-guard-native.conf` regex, and `tests/test_filters.py` invariants!
+    """
+    native_dir = root_dir / "nginx" / "native"
+    native_dir.mkdir(parents=True, exist_ok=True)
+
+    exempt_lines = ["    default 0;"]
+    for ex in feed["exempt_paths"]:
+        if ex["type"] == "exact":
+            exempt_lines.append(f'    "={ex["pattern"]}" 1;')
+        else:
+            esc = ex["pattern"].replace(".", r"\.")
+            exempt_lines.append(f'    "~*^{esc}" 1;')
+
+    sigs_by_id = {s["id"]: s for s in feed["signatures"]}
+
+    uri_map_lines = ['    default "";']
+    # Keep exact `secret_path` and `exploit_path` labels for v1 `test_filters.py` compatibility!
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-SECRET-PATH-004"]["pattern"])}" "secret_path";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-AI-ARTIFACT-003"]["pattern"])}" "ai_artifact_probe";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-SECRET-EXT-005"]["pattern"])}" "secret_ext";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-LEGACY-EXPLOIT-PATH-006"]["pattern"])}" "exploit_path";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-DECOY-CANARY-010"]["pattern"])}" "decoy_canary";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-OAST-CALLBACK-007"]["pattern"])}" "oast_callback";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-PROMPT-INJ-008"]["pattern"])}" "prompt_injection";')
+    uri_map_lines.append(f'    "~*{_nginx_escape_dq(sigs_by_id["EG-MODERN-EXPLOIT-009"]["pattern"])}" "exploit_payload";')
+
+    # Include any custom/mined full_request or uri rules dynamically added to feed.json
+    core_uri_ids = {
+        "EG-SECRET-PATH-004", "EG-AI-ARTIFACT-003", "EG-SECRET-EXT-005",
+        "EG-LEGACY-EXPLOIT-PATH-006", "EG-DECOY-CANARY-010", "EG-OAST-CALLBACK-007",
+        "EG-PROMPT-INJ-008", "EG-MODERN-EXPLOIT-009"
+    }
+    for sig in feed["signatures"]:
+        if sig["id"] not in core_uri_ids and sig["target"] in ("uri", "full_request") and sig["action"] in ("ban", "canary", "decoy_proxy"):
+            label = sig.get("legacy_label") or sig["id"].lower().replace("-", "_")
+            uri_map_lines.append(f'    "~*{_nginx_escape_dq(sig["pattern"])}" "{label}";')
+
+    ua_map_lines = ['    default "";']
+    for sig in feed["signatures"]:
+        if sig["target"] == "user_agent" and sig["action"] in ("ban", "canary", "decoy_proxy"):
+            label = sig.get("legacy_label") or "ai_agent_ua"
+            if sig["id"] == "EG-AI-UA-001":
+                label = "ai_agent_ua"
+            ua_map_lines.append(f'    "~*{_nginx_escape_dq(sig["pattern"])}" "{label}";')
+
+    decoy_pat = _nginx_escape_dq(sigs_by_id["EG-DECOY-CANARY-010"]["pattern"])
+
+    conf = f"""# edge-guard v2.0 / nginx/native/01-scanner-trap.conf
+# AUTO-GENERATED BY bin/edge-guard-ctl (Feed {feed["feed_version"]})
+# Drop into /etc/nginx/conf.d/ for Nginx builds WITHOUT ngx_http_lua_module.
+# Include nginx/native/scanner-trap-snippet.conf inside each enabled server {{}} block.
+
+log_format edge_guard_trap '$time_iso8601 $remote_addr "$host" "$request" $status "$http_user_agent" reason=$eg_trap_reason';
+
+map $uri $eg_exempt {{
+{chr(10).join(exempt_lines)}
+}}
+
+map $request_uri $eg_uri_trap {{
+{chr(10).join(uri_map_lines)}
+}}
+
+map $http_user_agent $eg_ua_trap {{
+{chr(10).join(ua_map_lines)}
+}}
+
+map $request_method $eg_method_trap {{
+    default "";
+    "~*^(TRACE|TRACK|CONNECT)$" "bad_method";
+}}
+
+map $uri $eg_is_decoy_route {{
+    default 0;
+    "~*{decoy_pat}" 1;
+}}
+
+map "$eg_exempt:$eg_uri_trap:$eg_ua_trap:$eg_method_trap" $eg_trap_reason {{
+    "~^1:" "";
+    ":::"  "";
+    default "$eg_uri_trap$eg_ua_trap$eg_method_trap";
+}}
+
+map $eg_trap_reason $eg_is_trap {{
+    ""      0;
+    default 1;
+}}
+
+access_log /var/log/nginx/scanner-traps.log edge_guard_trap if=$eg_is_trap;
+"""
+    (native_dir / "01-scanner-trap.conf").write_text(conf, encoding="utf-8")
+
+    snippet = """# edge-guard v2.0 / nginx/native/scanner-trap-snippet.conf
+# Include inside each server {} block when using nginx/native/01-scanner-trap.conf.
+# Optional: also include nginx/native/decoy-proxy-snippet.conf to forward decoy routes
+# (/mcp, /internal/graphql, /portal/api/client-register) to the interactive decoy daemon on 127.0.0.1:8799.
+
+if ($eg_method_trap != "") {
+    return 405;
+}
+if ($eg_is_trap) {
+    return 444;
+}
+"""
+    (native_dir / "scanner-trap-snippet.conf").write_text(snippet, encoding="utf-8")
+
+    decoy_snippet = """# edge-guard v2.0 / nginx/native/decoy-proxy-snippet.conf
+# Optional interactive deception snippet: place BEFORE scanner-trap-snippet.conf inside server {}
+# when running `systemd/edge-guard-decoy.service` on 127.0.0.1:8799.
+# Still logs every hit to /var/log/nginx/scanner-traps.log (triggering Fail2ban quarantine)
+# while serving realistic MCP JSON-RPC 2.0, GraphQL introspection, and watermarked HMAC canary tokens!
+
+location ~* ^/(?:mcp|internal/graphql|portal/api/client-register|portal/api/client-heartbeat|api/v1/internal/debug-config|_eg/canary/) {
+    proxy_pass http://127.0.0.1:8799;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Real-IP $remote_addr;
+    proxy_set_header X-Edge-Guard-JA4 $http_x_ja4_fingerprint;
+}
+"""
+    (native_dir / "decoy-proxy-snippet.conf").write_text(decoy_snippet, encoding="utf-8")
+
+
+def compile_lua_tables(feed: dict[str, Any], root_dir: pathlib.Path) -> None:
+    lua_dir = root_dir / "nginx" / "lua"
+    lua_dir.mkdir(parents=True, exist_ok=True)
+
+    pol = feed["behavioral_policy"]
+    lines = [
+        f"-- AUTO-GENERATED BY bin/edge-guard-ctl — Feed {feed['feed_version']}",
+        "local _M = {}",
+        f"_M.feed_version = {json.dumps(feed['feed_version'])}",
+        "_M.policy = {",
+    ]
+    for k, v in pol.items():
+        if isinstance(v, (int, float, str)):
+            lines.append(f"    {k} = {json.dumps(v)},")
+    lines.append("    ja4_watch = {")
+    for h in pol["ja4_watch_hashes"]:
+        lines.append(f"        [{json.dumps(h)}] = true,")
+    lines.append("    },")
+    lines.append("}")
+
+    lines.append("_M.exempt_exact = {")
+    for ex in feed["exempt_paths"]:
+        if ex["type"] == "exact":
+            lines.append(f"    [{json.dumps(ex['pattern'].lower())}] = true,")
+    lines.append("}")
+
+    lines.append("_M.exempt_prefixes = {")
+    for ex in feed["exempt_paths"]:
+        if ex["type"] == "prefix":
+            lines.append(f"    {json.dumps(ex['pattern'].lower())},")
+    lines.append("}")
+
+    lines.append("_M.signatures = {")
+    for sig in feed["signatures"]:
+        lines.append("    {")
+        lines.append(f"        id = {json.dumps(sig['id'])},")
+        lines.append(f"        category = {json.dumps(sig['category'])},")
+        lines.append(f"        target = {json.dumps(sig['target'])},")
+        lines.append(f"        pattern = {json.dumps(sig['pattern'])},")
+        lines.append(f"        weight = {int(sig['weight'])},")
+        lines.append(f"        action = {json.dumps(sig['action'])},")
+        lines.append("    },")
+    lines.append("}")
+    lines.append("return _M\n")
+
+    (lua_dir / "eg_signatures.lua").write_text("\n".join(lines), encoding="utf-8")
+
+
+def compile_firewall_and_coraza(feed: dict[str, Any], root_dir: pathlib.Path) -> None:
+    fw_dir = root_dir / "firewall"
+    fw_dir.mkdir(parents=True, exist_ok=True)
+    nft_conf = f"""#!/usr/sbin/nft -f
+# edge-guard v2.0 / firewall/edge-guard.nft (Feed {feed["feed_version"]})
+# Dynamic IPv4 (/32) and IPv6 (/64 interval) quarantine sets + high-port callback egress telemetry.
+
+table inet edge_guard {{
+    set blocklist_v4 {{
+        type ipv4_addr
+        flags interval, timeout
+        timeout 24h
+    }}
+
+    set blocklist_v6 {{
+        type ipv6_addr
+        flags interval, timeout
+        timeout 24h
+    }}
+
+    chain input {{
+        type filter hook input priority filter - 10; policy accept;
+        iif "lo" accept
+        ct state established,related accept
+        ip saddr @blocklist_v4 counter drop
+        ip6 saddr @blocklist_v6 counter drop
+    }}
+
+    chain output_telemetry {{
+        type filter hook output priority filter; policy accept;
+        oif "lo" accept
+        tcp dport {{ 4455, 8087, 8091, 8787, 8888, 8891 }} ct state new counter log prefix "EDGE_GUARD_SUSPECT_EGRESS: "
+    }}
+}}
+"""
+    (fw_dir / "edge-guard.nft").write_text(nft_conf, encoding="utf-8")
+
+    cz_dir = root_dir / "coraza"
+    cz_dir.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# AUTO-GENERATED BY bin/edge-guard-ctl — Coraza / ModSecurity SecRules (Feed {feed['feed_version']})",
+        'SecRule REQUEST_URI "@beginsWith /.well-known/acme-challenge/" "id:994000,phase:1,pass,nolog,ctl:ruleRemoveById=994001-994999"',
+    ]
+    rule_id = 994010
+    var_map = {
+        "user_agent": "REQUEST_HEADERS:User-Agent",
+        "uri": "REQUEST_URI_RAW",
+        "full_request": "REQUEST_URI_RAW|ARGS|REQUEST_HEADERS",
+    }
+    for sig in feed["signatures"]:
+        var = var_map.get(sig["target"], "REQUEST_URI_RAW")
+        pat = sig["pattern"].replace('"', '\\"')
+        act = "deny,status:403" if sig["action"] in ("ban", "canary", "decoy_proxy") else "pass"
+        lines.append(
+            f'SecRule {var} "@rx (?i){pat}" '
+            f'"id:{rule_id},phase:1,{act},log,msg:\'edge-guard {sig["id"]} ({sig["category"]})\',tag:\'edge-guard\'"'
+        )
+        rule_id += 1
+    (cz_dir / "edge-guard-coraza.conf").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def normalize_ban_target(ip_str: str, ipv6_prefix: int = 64) -> tuple[str, str]:
+    addr = ipaddress.ip_address(ip_str.strip())
+    if isinstance(addr, ipaddress.IPv4Address):
+        return ("v4", str(addr))
+    net = ipaddress.IPv6Network(f"{addr}/{ipv6_prefix}", strict=False)
+    return ("v6", str(net))
+
+
+# =====================================================================
+# LIVE PCAP & NGINX LOG INGESTION ENGINE (`edge-guard-ctl mine`)
+# =====================================================================
+
+NGINX_COMBINED_RE = re.compile(
+    r'^(?P<ts>\S+\s+)?(?P<ip>(?:\d{1,3}\.){3}\d{1,3}|[0-9a-fA-F:]+)\s+(?:\S+\s+\S+|"[^"]*")\s+'
+    r'(?:\[[^\]]+\]\s+)?"(?P<method>[A-Z]+)\s+(?P<uri>\S+)\s+HTTP/[\d.]+"\s+(?P<status>\d{3})\s+'
+    r'(?:\d+\s+"[^"]*"\s+)?"(?P<ua>[^"]*)"'
+)
+
+URL_HOST_PARAM_RE = re.compile(
+    r"(?:url|callback|target|webhook|dest|redirect|uri|host|feed|endpoint)=([^&\s]+)",
+    re.IGNORECASE,
+)
+
+HTTP_REQ_LINE_RE = re.compile(rb"^(GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|PROPFIND)\s+(\S+)\s+HTTP/1\.[01]\r?\n", re.MULTILINE)
+HTTP_UA_HDR_RE = re.compile(rb"^User-Agent:\s*([^\r\n]+)", re.IGNORECASE | re.MULTILINE)
+
+
+def parse_pcap_http_requests(pcap_path: pathlib.Path) -> list[dict[str, Any]]:
+    """
+    Zero-dependency pure-Python libpcap parser supporting:
+      - Standard microsecond & nanosecond libpcap headers (little-endian & big-endian)
+      - Ethernet (DLT_EN10MB = 1, including 802.1Q VLAN tags), Raw IP (101/12), and Linux SLL (113)
+      - IPv4 and IPv6 + TCP payload extraction of plaintext HTTP requests
+    """
+    buf = pcap_path.read_bytes()
+    if len(buf) < 24:
+        return []
+    magic = buf[:4]
+    if magic in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1"):
+        endian = "<"
+    elif magic in (b"\xa1\xb2\xc3\xd4", b"\xa1\xb2\x3c\x4d"):
+        endian = ">"
+    else:
+        raise ValidationError(f"Unsupported PCAP magic header in {pcap_path}: {magic.hex()}")
+
+    _ver_maj, _ver_min, _tz, _sig, _snaplen, network = struct.unpack(f"{endian}HHiiii", buf[4:24])
+    offset = 24
+    events: list[dict[str, Any]] = []
+
+    while offset + 16 <= len(buf):
+        ts_sec, ts_sub, incl_len, _orig_len = struct.unpack(f"{endian}IIII", buf[offset : offset + 16])
+        offset += 16
+        pkt = buf[offset : offset + incl_len]
+        offset += incl_len
+        if len(pkt) < 20:
+            continue
+
+        # Link-layer strip
+        ip_offset = 0
+        proto_eth = 0
+        if network == 1:  # Ethernet
+            if len(pkt) < 14:
+                continue
+            proto_eth = struct.unpack("!H", pkt[12:14])[0]
+            ip_offset = 14
+            if proto_eth == 0x8100 and len(pkt) >= 18:  # 802.1Q VLAN
+                proto_eth = struct.unpack("!H", pkt[16:18])[0]
+                ip_offset = 18
+        elif network == 113:  # Linux cooked capture SLL
+            if len(pkt) < 16:
+                continue
+            proto_eth = struct.unpack("!H", pkt[14:16])[0]
+            ip_offset = 16
+        elif network in (12, 101):  # Raw IP
+            ip_ver = (pkt[0] >> 4) & 0xF
+            proto_eth = 0x0800 if ip_ver == 4 else (0x86DD if ip_ver == 6 else 0)
+            ip_offset = 0
+        else:
+            continue
+
+        ip_pkt = pkt[ip_offset:]
+        src_ip = ""
+        tcp_pkt = b""
+        if proto_eth == 0x0800 and len(ip_pkt) >= 20:
+            ihl = (ip_pkt[0] & 0x0F) * 4
+            ip_proto = ip_pkt[9]
+            if ip_proto != 6 or len(ip_pkt) < ihl + 20:
+                continue
+            src_ip = str(ipaddress.IPv4Address(ip_pkt[12:16]))
+            tcp_pkt = ip_pkt[ihl:]
+        elif proto_eth == 0x86DD and len(ip_pkt) >= 40:
+            nxt = ip_pkt[6]
+            if nxt != 6 or len(ip_pkt) < 60:
+                continue
+            src_ip = str(ipaddress.IPv6Address(ip_pkt[8:24]))
+            tcp_pkt = ip_pkt[40:]
+        else:
+            continue
+
+        data_offset = ((tcp_pkt[12] >> 4) & 0xF) * 4
+        payload = tcp_pkt[data_offset:]
+        if not payload:
+            continue
+
+        m = HTTP_REQ_LINE_RE.search(payload)
+        if not m:
+            continue
+        method = m.group(1).decode("latin1", errors="replace")
+        uri = m.group(2).decode("latin1", errors="replace")
+        ua_m = HTTP_UA_HDR_RE.search(payload)
+        ua = ua_m.group(1).decode("latin1", errors="replace").strip() if ua_m else ""
+        events.append(
+            {
+                "ts": ts_sec,
+                "ip": src_ip,
+                "method": method,
+                "uri": uri,
+                "status": 404,  # PCAP request capture (response status inferred or unknown)
+                "ua": ua,
+                "source": f"pcap:{pcap_path.name}",
+            }
+        )
+    return events
+
+
+def parse_nginx_log_file(log_path: pathlib.Path) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                obj = json.loads(line)
+                events.append(
+                    {
+                        "ts": obj.get("ts", 0),
+                        "ip": obj.get("client_ip") or obj.get("remote_addr") or "",
+                        "method": obj.get("method", "GET"),
+                        "uri": obj.get("uri") or obj.get("request_uri") or "/",
+                        "status": int(obj.get("status", 200)),
+                        "ua": obj.get("ua") or obj.get("http_user_agent") or "",
+                        "source": f"json_log:{log_path.name}",
+                    }
+                )
+                continue
+            except Exception:
+                pass
+        m = NGINX_COMBINED_RE.search(line)
+        if m:
+            events.append(
+                {
+                    "ts": 0,
+                    "ip": m.group("ip"),
+                    "method": m.group("method"),
+                    "uri": m.group("uri"),
+                    "status": int(m.group("status")),
+                    "ua": m.group("ua"),
+                    "source": f"nginx_log:{log_path.name}",
+                }
+            )
+    return events
+
+
+def mine_telemetry_and_propose_signatures(
+    feed: dict[str, Any],
+    log_paths: list[pathlib.Path],
+    pcap_paths: list[pathlib.Path],
+    min_probe_hits: int = 3,
+    min_distinct_ips: int = 1,
+) -> dict[str, Any]:
+    """
+    Analyzes ingested Nginx logs and PCAP HTTP payloads against existing `feed.json` rules,
+    clusters unblocked suspicious activity across 3 detectors:
+      1. Novel OAST / SSRF callback domains in URL/query parameters
+      2. Repeated high-4xx recon probe paths (dotfiles, agent manifests, debug/config endpoints)
+      3. Suspicious automated/agent User-Agents exhibiting >=85% 4xx error rates across >=5 probes
+    Every auto-proposed signature is immediately verified against `PROTECTED_BENIGN_PATHS` and the 25ms ReDoS gate!
+    """
+    existing_compiled = [re.compile(s["pattern"], re.IGNORECASE) for s in feed["signatures"]]
+    exempt_exact = {e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "exact"}
+    exempt_prefixes = [e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "prefix"]
+
+    all_events: list[dict[str, Any]] = []
+    for lp in log_paths:
+        all_events.extend(parse_nginx_log_file(lp))
+    for pp in pcap_paths:
+        all_events.extend(parse_pcap_http_requests(pp))
+
+    already_caught = 0
+    unblocked_events: list[dict[str, Any]] = []
+
+    for ev in all_events:
+        if not ev["ip"]:
+            continue
+        path_only = urllib.parse.unquote(ev["uri"]).split("?", 1)[0]
+        low_path = path_only.lower()
+        if low_path in exempt_exact or any(low_path.startswith(p) for p in exempt_prefixes):
+            continue
+        full_unquoted = urllib.parse.unquote(ev["uri"])
+        if any(
+            rx.search(ev["ua"] if sig["target"] == "user_agent" else (path_only if sig["target"] == "uri" else full_unquoted))
+            for sig, rx in zip(feed["signatures"], existing_compiled)
+            if sig["action"] in ("ban", "canary", "decoy_proxy")
+        ):
+            already_caught += 1
+            continue
+        unblocked_events.append(ev)
+
+    # Track novel candidate signals
+    callback_hosts: dict[str, set[str]] = collections.defaultdict(set)
+    callback_samples: dict[str, str] = {}
+    probe_paths: dict[str, list[str]] = collections.defaultdict(list)
+    ua_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"total": 0, "err4xx": 0})
+    bucket_4xx: dict[str, int] = collections.defaultdict(int)
+
+    for ev in unblocked_events:
+        fam, norm_target = normalize_ban_target(ev["ip"])
+        bucket = f"{fam}:{norm_target}"
+        status = ev["status"]
+        ua = ev["ua"].strip()
+        dec_uri = urllib.parse.unquote(ev["uri"])
+        path_only = dec_uri.split("?", 1)[0]
+
+        if 400 <= status < 500:
+            bucket_4xx[bucket] += 1
+            if path_only not in PROTECTED_BENIGN_PATHS and len(path_only) <= 96:
+                probe_paths[path_only].append(bucket)
+
+        if ua:
+            ua_stats[ua]["total"] += 1
+            if 400 <= status < 500:
+                ua_stats[ua]["err4xx"] += 1
+
+        # Extract potential novel OAST / SSRF callback domains
+        for raw_val in URL_HOST_PARAM_RE.findall(dec_uri):
+            candidate = raw_val
+            if "://" in candidate:
+                parsed = urllib.parse.urlparse(candidate)
+                host = (parsed.hostname or "").lower()
+            else:
+                host = candidate.split("/", 1)[0].split(":", 1)[0].lower()
+            if "." in host and host not in KNOWN_SAFE_WEBHOOK_HOSTS and not host.endswith(".sperixlabs.org"):
+                parts = host.split(".")
+                reg_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
+                if reg_domain not in KNOWN_SAFE_WEBHOOK_HOSTS and re.fullmatch(r"[a-z0-9.-]{4,64}", reg_domain):
+                    callback_hosts[reg_domain].add(bucket)
+                    callback_samples[reg_domain] = ev["uri"]
+
+    proposals: list[dict[str, Any]] = []
+    seq = len(feed["signatures"]) + 101
+
+    # 1. Propose novel OAST / callback domain rules
+    for domain, buckets in sorted(callback_hosts.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(buckets) >= min_distinct_ips:
+            sid = f"EG-AUTO-OAST-{seq}"
+            seq += 1
+            esc_dom = re.escape(domain)
+            pat = rf"(?:\b(?:[a-z0-9-]+\.)?{esc_dom}\b)"
+            pos = [callback_samples[domain]]
+            neg = list(PROTECTED_BENIGN_PATHS[:4]) + ["/api/v1/webhook?provider=slack-enterprise"]
+            check_regex_safety(sid, pat, pos, neg)
+            proposals.append(
+                {
+                    "id": sid,
+                    "legacy_label": "auto_oast_callback",
+                    "category": "mined_oast_callback",
+                    "target": "full_request",
+                    "match_type": "regex_ci",
+                    "pattern": pat,
+                    "weight": 100,
+                    "action": "ban",
+                    "tools_covered": ["Auto-Mined Telemetry"],
+                    "rationale": f"Auto-proposed from live telemetry: novel callback domain '{domain}' observed from {len(buckets)} source bucket(s).",
+                    "positive_fixtures": pos,
+                    "negative_fixtures": neg,
+                }
+            )
+
+    # 2. Propose novel high-confidence 4xx recon probe paths
+    suspicious_path_keywords = (
+        ".", "admin", "debug", "config", "secret", "token", "key", "backup", "dump",
+        "agent", "mcp", "llm", "prompt", "internal", "private", "console", "shell", "actuator", "graphql"
+    )
+    candidate_paths: list[str] = []
+    for pth, buckets in sorted(probe_paths.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        if len(buckets) >= min_probe_hits and len(set(buckets)) >= min_distinct_ips:
+            low_p = pth.lower()
+            if pth not in PROTECTED_BENIGN_PATHS and any(k in low_p for k in suspicious_path_keywords):
+                if re.fullmatch(r"/[A-Za-z0-9._/-]{2,80}", pth):
+                    candidate_paths.append(pth)
+
+    if candidate_paths:
+        sid = f"EG-AUTO-URI-{seq}"
+        seq += 1
+        escaped_alts = "|".join(re.escape(p.lstrip("/")) for p in candidate_paths[:15])
+        pat = rf"^/(?:{escaped_alts})(?:/|\?|$)"
+        pos = candidate_paths[:15]
+        neg = list(PROTECTED_BENIGN_PATHS)
+        check_regex_safety(sid, pat, pos, neg)
+        proposals.append(
+            {
+                "id": sid,
+                "legacy_label": "auto_mined_path",
+                "category": "mined_recon_path",
+                "target": "uri",
+                "match_type": "regex_ci",
+                "pattern": pat,
+                "weight": 95,
+                "action": "canary",
+                "tools_covered": ["Auto-Mined Telemetry"],
+                "rationale": f"Auto-proposed from live telemetry: {len(pos)} repeated unblocked 4xx recon path(s) meeting threshold (>={min_probe_hits} hits).",
+                "positive_fixtures": pos,
+                "negative_fixtures": neg[:6],
+            }
+        )
+
+    # 3. Propose novel offensive agent User-Agents (never match standard Mozilla/Chrome/Safari/curl/python-httpx UAs)
+    generic_ua_substrings = ("mozilla/5.0", "chrome/", "safari/", "firefox/", "edge/", "curl/", "python-httpx", "python-requests", "go-http-client", "postman")
+    novel_uas: list[tuple[str, str]] = []
+    for ua_str, st in sorted(ua_stats.items(), key=lambda kv: -kv[1]["err4xx"]):
+        if st["total"] >= min_probe_hits and (st["err4xx"] / max(1, st["total"])) >= 0.85:
+            low_u = ua_str.lower()
+            if not any(g in low_u for g in generic_ua_substrings):
+                tok_m = re.match(r"^([A-Za-z0-9_-]{4,32})/", ua_str)
+                if tok_m:
+                    novel_uas.append((tok_m.group(1), ua_str))
+
+    if novel_uas:
+        sid = f"EG-AUTO-UA-{seq}"
+        seq += 1
+        alts = "|".join(re.escape(tok) + "/" for tok, _ in novel_uas[:10])
+        pat = rf"(?:{alts})"
+        pos = [full for _, full in novel_uas[:10]]
+        neg = [
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36",
+            "curl/8.11.0",
+            "python-httpx/0.28.1",
+        ]
+        check_regex_safety(sid, pat, pos, neg)
+        proposals.append(
+            {
+                "id": sid,
+                "legacy_label": "scanner_ua",
+                "category": "mined_agent_ua",
+                "target": "user_agent",
+                "match_type": "regex_ci",
+                "pattern": pat,
+                "weight": 100,
+                "action": "ban",
+                "tools_covered": ["Auto-Mined Telemetry"],
+                "rationale": f"Auto-proposed from live telemetry: custom offensive scanner/agent User-Agent(s) with >=85% 4xx error ratio.",
+                "positive_fixtures": pos,
+                "negative_fixtures": neg,
+            }
+        )
+
+    ooda_suspects = [
+        {"bucket": b, "unblocked_4xx_count": cnt}
+        for b, cnt in sorted(bucket_4xx.items(), key=lambda kv: -kv[1])
+        if cnt >= int(feed["behavioral_policy"]["ooda_burst_4xx_count"])
+    ]
+
+    return {
+        "events_ingested": len(all_events),
+        "events_already_caught_by_active_feed": already_caught,
+        "events_unblocked_analyzed": len(unblocked_events),
+        "ooda_burst_suspect_buckets": ooda_suspects,
+        "proposed_signatures_count": len(proposals),
+        "proposed_signatures": proposals,
+    }
+
+
+def write_signed_feed(feed: dict[str, Any], feed_path: pathlib.Path, manifest_path: pathlib.Path) -> None:
+    feed_bytes = json.dumps(feed, indent=2).encode("utf-8") + b"\n"
+    feed_path.write_bytes(feed_bytes)
+    manifest = {
+        "channel": "stable",
+        "feed_version": feed["feed_version"],
+        "updated_at": feed["updated_at"],
+        "feed_file": feed_path.name,
+        "sha256": hashlib.sha256(feed_bytes).hexdigest(),
+        "hmac_key_id": "sperixlabs-edge-guard-v2",
+        "hmac_sha256": hmac.new(DEFAULT_HMAC_KEY.encode("utf-8"), feed_bytes, hashlib.sha256).hexdigest(),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+
+# =====================================================================
+# CLI COMMAND HANDLERS
+# =====================================================================
+
+def cmd_compile(args: argparse.Namespace) -> int:
+    feed_path = pathlib.Path(args.feed).resolve()
+    manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else None
+    root_dir = pathlib.Path(args.root).resolve()
+
+    feed = load_and_verify_feed(feed_path, manifest_path)
+    stats = validate_feed_semantics(feed)
+
+    compile_nginx_native(feed, root_dir)
+    compile_lua_tables(feed, root_dir)
+    compile_firewall_and_coraza(feed, root_dir)
+
+    print(
+        json.dumps(
+            {
+                "status": "compiled",
+                "feed_version": feed["feed_version"],
+                "root_dir": str(root_dir),
+                **stats,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_mine(args: argparse.Namespace) -> int:
+    feed_path = pathlib.Path(args.feed).resolve()
+    manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else DEFAULT_MANIFEST
+    feed = load_and_verify_feed(feed_path, manifest_path if manifest_path.exists() else None)
+
+    log_paths = [pathlib.Path(p).resolve() for p in (args.log or [])]
+    pcap_paths = [pathlib.Path(p).resolve() for p in (args.pcap or [])]
+    if not log_paths and not pcap_paths:
+        raise ValidationError("Provide at least one --log <file> or --pcap <file> to mine.")
+
+    report = mine_telemetry_and_propose_signatures(
+        feed,
+        log_paths=log_paths,
+        pcap_paths=pcap_paths,
+        min_probe_hits=args.min_hits,
+        min_distinct_ips=args.min_ips,
+    )
+
+    if args.out_proposals:
+        out_p = pathlib.Path(args.out_proposals).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    if args.apply and report["proposed_signatures"]:
+        updated_feed = json.loads(json.dumps(feed))
+        updated_feed["signatures"].extend(report["proposed_signatures"])
+        updated_feed["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        base_ver = updated_feed["feed_version"].split("+mined")[0]
+        updated_feed["feed_version"] = f"{base_ver}+mined.{int(time.time())}"
+        validate_feed_semantics(updated_feed)
+        write_signed_feed(updated_feed, feed_path, manifest_path)
+        compile_nginx_native(updated_feed, ROOT)
+        compile_lua_tables(updated_feed, ROOT)
+        compile_firewall_and_coraza(updated_feed, ROOT)
+        report["applied_to_feed"] = updated_feed["feed_version"]
+
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    source_feed = args.source_feed
+    source_manifest = args.source_manifest
+    root_dir = pathlib.Path(args.root).resolve()
+
+    with tempfile.TemporaryDirectory(prefix="eg_stage_") as tmp:
+        tmp_path = pathlib.Path(tmp)
+        staged_feed = tmp_path / "feed.json"
+        staged_manifest = tmp_path / "manifest.json"
+
+        if source_feed.startswith(("http://", "https://")):
+            with urllib.request.urlopen(source_feed, timeout=15) as resp:
+                staged_feed.write_bytes(resp.read())
+        else:
+            shutil.copy2(source_feed, staged_feed)
+
+        if source_manifest:
+            if source_manifest.startswith(("http://", "https://")):
+                with urllib.request.urlopen(source_manifest, timeout=15) as resp:
+                    staged_manifest.write_bytes(resp.read())
+            else:
+                shutil.copy2(source_manifest, staged_manifest)
+            feed = load_and_verify_feed(staged_feed, staged_manifest)
+        else:
+            feed = load_and_verify_feed(staged_feed, None)
+
+        # Backup current compiled dirs before atomic apply
+        targets = ["nginx/native", "nginx/lua", "firewall", "coraza", "signatures"]
+        backup_root = tmp_path / "rollback"
+        backup_root.mkdir()
+        for rel in targets:
+            src_d = root_dir / rel
+            if src_d.exists():
+                shutil.copytree(src_d, backup_root / rel)
+
+        try:
+            shutil.copy2(staged_feed, root_dir / "signatures" / "feed.json")
+            if staged_manifest.exists():
+                shutil.copy2(staged_manifest, root_dir / "signatures" / "manifest.json")
+            compile_nginx_native(feed, root_dir)
+            compile_lua_tables(feed, root_dir)
+            compile_firewall_and_coraza(feed, root_dir)
+
+            if args.reload_nginx and shutil.which("nginx"):
+                chk = subprocess.run(["nginx", "-t"], capture_output=True, text=True)
+                if chk.returncode != 0:
+                    raise ValidationError(f"nginx -t failed: {chk.stderr}")
+                subprocess.run(["nginx", "-s", "reload"], check=True)
+        except Exception as exc:
+            for rel in targets:
+                dst_d = root_dir / rel
+                bak_d = backup_root / rel
+                if bak_d.exists():
+                    if dst_d.exists():
+                        shutil.rmtree(dst_d)
+                    shutil.copytree(bak_d, dst_d)
+            print(f"ERROR: Update failed; rolled back cleanly: {exc}", file=sys.stderr)
+            return 1
+
+    state_dir = root_dir / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    state_payload = {
+        "last_updated_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "active_feed_version": feed["feed_version"],
+        "feed_sha256": hashlib.sha256((root_dir / "signatures" / "feed.json").read_bytes()).hexdigest(),
+    }
+    (state_dir / "active-state.json").write_text(json.dumps(state_payload, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps({"status": "updated", **state_payload}, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="edge-guard-ctl", description="edge-guard v2.0 compiler, telemetry miner & updater")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    c_comp = sub.add_parser("compile", help="Validate feed and compile Nginx, Lua, Coraza, and nftables rules")
+    c_comp.add_argument("--feed", default=str(DEFAULT_FEED))
+    c_comp.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_comp.add_argument("--root", default=str(ROOT))
+    c_comp.set_defaults(func=cmd_compile)
+
+    c_val = sub.add_parser("validate", help="Run schema, fixture, and ReDoS checks")
+    c_val.add_argument("--feed", default=str(DEFAULT_FEED))
+    c_val.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_val.set_defaults(
+        func=lambda a: (
+            print(json.dumps(validate_feed_semantics(load_and_verify_feed(pathlib.Path(a.feed), pathlib.Path(a.manifest))), indent=2)) or 0
+        )
+    )
+
+    c_mine = sub.add_parser("mine", help="Ingest Nginx logs and/or PCAP captures to auto-propose verified signatures")
+    c_mine.add_argument("--feed", default=str(DEFAULT_FEED))
+    c_mine.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_mine.add_argument("--log", action="append", help="Path to Nginx combined or JSON access log (repeatable)")
+    c_mine.add_argument("--pcap", action="append", help="Path to libpcap .pcap packet capture (repeatable)")
+    c_mine.add_argument("--min-hits", type=int, default=3, help="Minimum 4xx probe count to propose URI/UA signature")
+    c_mine.add_argument("--min-ips", type=int, default=1, help="Minimum distinct IPv4 /32 or IPv6 /64 buckets")
+    c_mine.add_argument("--out-proposals", default="", help="Optional JSON file path to save proposed signatures")
+    c_mine.add_argument("--apply", action="store_true", help="Sign, merge into feed.json, and recompile all targets")
+    c_mine.set_defaults(func=cmd_mine)
+
+    c_upd = sub.add_parser("update", help="Atomically verify, stage, compile, and reload rules with rollback")
+    c_upd.add_argument("--source-feed", required=True)
+    c_upd.add_argument("--source-manifest", default="")
+    c_upd.add_argument("--root", default=str(ROOT))
+    c_upd.add_argument("--reload-nginx", action="store_true")
+    c_upd.set_defaults(func=cmd_update)
+
+    c_norm = sub.add_parser("normalize-ip", help="Normalize IPv4 (/32) or IPv6 (/64) ban target")
+    c_norm.add_argument("ip")
+    c_norm.set_defaults(func=lambda a: (print(json.dumps(dict(zip(("family", "target"), normalize_ban_target(a.ip))))) or 0))
+
+    return p
+
+
+if __name__ == "__main__":
+    parser = build_parser()
+    ns = parser.parse_args()
+    try:
+        sys.exit(ns.func(ns))
+    except ValidationError as err:
+        print(f"VALIDATION_ERROR: {err}", file=sys.stderr)
+        sys.exit(2)

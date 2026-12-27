@@ -1,0 +1,31 @@
+[Unit]
+Description=edge-guard v2.0 Interactive MCP & GraphQL Deception Microservice
+After=network.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/edge-guard
+ExecStart=/usr/bin/python3 /opt/edge-guard/decoy/mcp_graphql_decoy.py --host 127.0.0.1 --port 8799 --db /var/lib/edge-guard/decoy-telemetry.db --log /var/log/edge-guard/decoy-events.jsonl
+Restart=on-failure
+RestartSec=3s
+
+# Hardened systemd sandboxing aligned with systemd/hardened-service-preset.conf
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/edge-guard /var/log/edge-guard
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

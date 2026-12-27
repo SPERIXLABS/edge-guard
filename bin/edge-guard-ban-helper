@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+"""
+edge-guard-ban-helper — Fail2ban action bridge that normalizes IPv6 /128 hits into /64 subnet
+quarantines in `nftables` (`inet edge_guard blocklist_v4` / `blocklist_v6`) or `ufw`.
+"""
+import ipaddress
+import shutil
+import subprocess
+import sys
+
+
+def normalize(ip_raw: str) -> tuple[str, str]:
+    addr = ipaddress.ip_address(ip_raw.strip())
+    if isinstance(addr, ipaddress.IPv4Address):
+        return ("v4", str(addr))
+    net = ipaddress.IPv6Network(f"{addr}/64", strict=False)
+    return ("v6", str(net))
+
+
+def main() -> int:
+    if len(sys.argv) < 3 or sys.argv[1] not in ("ban", "unban"):
+        print("Usage: edge-guard-ban-helper <ban|unban> <ip> [bantime_seconds]", file=sys.stderr)
+        return 2
+    action = sys.argv[1]
+    fam, target = normalize(sys.argv[2])
+    set_name = "blocklist_v4" if fam == "v4" else "blocklist_v6"
+
+    if shutil.which("nft"):
+        if action == "ban":
+            bantime = max(60, min(int(float(sys.argv[3])) if len(sys.argv) > 3 else 86400, 2592000))
+            cmd = ["nft", "add", "element", "inet", "edge_guard", set_name, f"{{ {target} timeout {bantime}s }}"]
+        else:
+            cmd = ["nft", "delete", "element", "inet", "edge_guard", set_name, f"{{ {target} }}"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode == 0 or action == "unban":
+            return 0
+
+    if shutil.which("ufw"):
+        cmd = ["ufw", "insert", "1", "deny", "from", target, "to", "any"] if action == "ban" else ["ufw", "delete", "deny", "from", target, "to", "any"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        return 0 if (res.returncode == 0 or action == "unban") else res.returncode
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

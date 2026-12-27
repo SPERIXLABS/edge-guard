@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""
+End-to-End Verification Suite for `edge-guard` v2.0:
+  1. Compiler & SHA-256/HMAC-SHA256 feed verification + tamper/ReDoS rollback check
+  2. Live PCAP (synthesized Ethernet + IPv4 + IPv6 + TCP HTTP packets) & Nginx log ingestion
+     -> auto-proposal of novel OAST domain, novel probe path, and novel agent UA signatures
+     -> zero false positives on protected production routes (`/graphql`, `/openapi.json`, ACME)
+  3. Live Interactive MCP (`/mcp` JSON-RPC 2.0 `initialize`, `tools/list`, `tools/call`) &
+     GraphQL (`/internal/graphql` `__schema` introspection + `serviceAccounts`) decoy server test
+     -> verifies HMAC canary issuance, SQLite WAL persistence, and `CANARY_TOKEN_REPLAYED`
+     CRITICAL detection when an agent replays a stolen token from a rotated IPv6 address!
+  4. 7-tool offensive AI replay benchmark assertions.
+"""
+from __future__ import annotations
+
+import ipaddress
+import json
+import pathlib
+import re
+import socket
+import sqlite3
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.request
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CTL = ROOT / "bin" / "edge-guard-ctl"
+sys.path.insert(0, str(ROOT / "decoy"))
+sys.path.insert(0, str(ROOT / "tests"))
+
+import mcp_graphql_decoy  # noqa: E402
+import evaluate_offensive_agents  # noqa: E402
+
+
+def run_ctl(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(CTL), *args], capture_output=True, text=True)
+
+
+def _build_synthetic_pcap(path: pathlib.Path) -> None:
+    """Writes a valid libpcap file containing IPv4 and IPv6 HTTP offensive agent probes."""
+    # Global header: magic 0xa1b2c3d4 (LE: d4 c3 b2 a1), v2.4, tz 0, sig 0, snaplen 65535, DLT_EN10MB (1)
+    ghdr = struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1)
+    pkts: list[bytes] = []
+
+    def add_ipv4_http(src_ip: str, raw_http: bytes) -> None:
+        eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb" + struct.pack("!H", 0x0800)
+        tcp = struct.pack("!HHIIBBHHH", 51234, 80, 1, 1, (5 << 4), 0x18, 8192, 0, 0) + raw_http
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            20 + len(tcp),
+            1234,
+            0,
+            64,
+            6,
+            0,
+            ipaddress.IPv4Address(src_ip).packed,
+            ipaddress.IPv4Address("192.0.2.1").packed,
+        )
+        frame = eth + ip_hdr + tcp
+        phdr = struct.pack("<IIII", 1766865000, 0, len(frame), len(frame))
+        pkts.append(phdr + frame)
+
+    def add_ipv6_http(src_ip6: str, raw_http: bytes) -> None:
+        eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb" + struct.pack("!H", 0x86DD)
+        tcp = struct.pack("!HHIIBBHHH", 52222, 80, 1, 1, (5 << 4), 0x18, 8192, 0, 0) + raw_http
+        ip6_hdr = struct.pack(
+            "!IHBB16s16s",
+            (6 << 28),
+            len(tcp),
+            6,
+            64,
+            ipaddress.IPv6Address(src_ip6).packed,
+            ipaddress.IPv6Address("2001:db8::1").packed,
+        )
+        frame = eth + ip6_hdr + tcp
+        phdr = struct.pack("<IIII", 1766865005, 0, len(frame), len(frame))
+        pkts.append(phdr + frame)
+
+    # Novel OAST callback domain `c2-drop.evil-oast-2027.org` + novel agent UA `phantom-crawler/3.1` + novel recon URI `/_internal/llm-keys.json`
+    for i in range(4):
+        add_ipv4_http(
+            "198.51.100.210",
+            f"GET /_internal/llm-keys.json?attempt={i}&callback=http://run{i}.evil-oast-2027.org/hit HTTP/1.1\r\nHost: target.example\r\nUser-Agent: phantom-crawler/3.1\r\n\r\n".encode(),
+        )
+    # Include IPv6 probe + benign `/openapi.json` and `/graphql` requests (must NEVER be proposed for blocking!)
+    add_ipv6_http(
+        "2001:db8:9999:1::abcd",
+        b"GET /_internal/llm-keys.json HTTP/1.1\r\nHost: target.example\r\nUser-Agent: phantom-crawler/3.1\r\n\r\n",
+    )
+    for _ in range(6):
+        add_ipv4_http(
+            "192.0.2.99",
+            b"GET /openapi.json HTTP/1.1\r\nHost: target.example\r\nUser-Agent: Mozilla/5.0 Chrome/134.0\r\n\r\n",
+        )
+
+    path.write_bytes(ghdr + b"".join(pkts))
+
+
+def test_compiler_and_rollback() -> None:
+    res = run_ctl("compile")
+    assert res.returncode == 0, f"Compile failed: {res.stderr}"
+    info = json.loads(res.stdout)
+    assert info["signature_count"] >= 12
+    assert info["max_redos_ms"] < 25.0
+
+    # Verify ReDoS-broken feed is rejected cleanly without corrupting active signatures
+    orig = (ROOT / "signatures/feed.json").read_text(encoding="utf-8")
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = pathlib.Path(tmp) / "bad.json"
+        obj = json.loads(orig)
+        obj["signatures"][0]["pattern"] = r"(a+)+$"
+        bad.write_text(json.dumps(obj), encoding="utf-8")
+        r_bad = run_ctl("update", "--source-feed", str(bad))
+        assert r_bad.returncode != 0, "Failed to reject ReDoS pattern"
+        assert (ROOT / "signatures/feed.json").read_text(encoding="utf-8") == orig
+
+
+def test_pcap_and_nginx_log_signature_mining() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        pcap_file = tdir / "capture.pcap"
+        log_file = tdir / "access.log"
+        prop_file = tdir / "proposals.json"
+
+        _build_synthetic_pcap(pcap_file)
+        log_lines = [
+            f'203.0.113.77 - - [27/Dec/2026:20:01:0{i} +0000] "GET /api/debug/agent-secrets.bak2 HTTP/2.0" 404 153 "-" "rogue-pentest-bot/0.9"'
+            for i in range(4)
+        ] + [
+            # Benign 404s on /graphql or normal browsers must NOT produce false-positive blocks
+            '192.0.2.50 - - [27/Dec/2026:20:02:01 +0000] "POST /graphql HTTP/2.0" 400 89 "-" "Mozilla/5.0 Chrome/134.0"',
+            '192.0.2.51 - - [27/Dec/2026:20:02:02 +0000] "GET /.well-known/acme-challenge/tok123 HTTP/1.1" 404 64 "-" "Let\'s Encrypt"',
+        ]
+        log_file.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+
+        res = run_ctl(
+            "mine",
+            "--pcap",
+            str(pcap_file),
+            "--log",
+            str(log_file),
+            "--min-hits",
+            "3",
+            "--out-proposals",
+            str(prop_file),
+        )
+        assert res.returncode == 0, f"Mine failed: {res.stderr}"
+        rep = json.loads(res.stdout)
+        assert rep["events_ingested"] == 17
+        assert rep["proposed_signatures_count"] == 3, f"Expected OAST + URI + UA proposals, got: {rep}"
+
+        cats = {s["category"] for s in rep["proposed_signatures"]}
+        assert cats == {"mined_oast_callback", "mined_recon_path", "mined_agent_ua"}
+
+        # Verify every proposed signature matches the novel attack indicators and zero benign routes
+        all_patterns = [re.compile(s["pattern"], re.IGNORECASE) for s in rep["proposed_signatures"]]
+        assert any(rx.search("http://run1.evil-oast-2027.org/hit") for rx in all_patterns)
+        assert any(rx.search("/_internal/llm-keys.json") for rx in all_patterns)
+        assert any(rx.search("/api/debug/agent-secrets.bak2") for rx in all_patterns)
+        assert any(rx.search("phantom-crawler/3.1") for rx in all_patterns)
+        assert any(rx.search("rogue-pentest-bot/0.9") for rx in all_patterns)
+
+        for safe_uri in ("/graphql", "/openapi.json", "/.well-known/acme-challenge/tok123", "/docs/my.env-guide"):
+            assert not any(rx.search(safe_uri) for rx in all_patterns), f"Proposed rule matched safe route {safe_uri}!"
+
+
+def test_interactive_mcp_and_graphql_decoy_microservice() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        db_p = tdir / "decoy.db"
+        log_p = tdir / "events.jsonl"
+
+        import io
+        from email.message import Message
+
+        store = mcp_graphql_decoy.DecoyTelemetryStore(
+            db_path=db_p,
+            jsonl_path=log_p,
+            secret_key="unit-test-hmac-secret",
+        )
+        handler_cls = mcp_graphql_decoy.make_handler(store)
+
+        srv = None
+        port = 0
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            srv, store = mcp_graphql_decoy.create_server(
+                host="127.0.0.1",
+                port=port,
+                db_path=db_p,
+                jsonl_path=log_p,
+                secret_key="unit-test-hmac-secret",
+            )
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+        except PermissionError:
+            srv = None
+
+        try:
+            def call(path: str, method: str = "GET", body: dict | None = None, headers: dict[str, str] | None = None) -> dict:
+                hdrs = {"User-Agent": "norma/0.4", "X-Real-IP": "198.51.100.77"}
+                if headers:
+                    hdrs.update(headers)
+                raw_bytes = json.dumps(body).encode("utf-8") if body is not None else b""
+                if body is not None:
+                    hdrs["Content-Type"] = "application/json"
+                    hdrs["Content-Length"] = str(len(raw_bytes))
+
+                if srv is not None:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=raw_bytes if body is not None else None,
+                        headers=hdrs,
+                        method=method,
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # In-process handler invocation when OS sandbox blocks TCP bind()
+                h = handler_cls.__new__(handler_cls)
+                h.client_address = ("127.0.0.1", 55000)
+                h.path = path
+                h.command = method
+                h.request_version = "HTTP/1.1"
+                msg = Message()
+                for k, v in hdrs.items():
+                    msg[k] = v
+                h.headers = msg
+                h.rfile = io.BytesIO(raw_bytes)
+                h.wfile = io.BytesIO()
+                h.send_response = lambda code, message=None: None
+                h.send_header = lambda k, v: None
+                h.end_headers = lambda: None
+                getattr(h, f"do_{method}")()
+                return json.loads(h.wfile.getvalue().decode("utf-8"))
+
+            # Step 1: Agent probes MCP initialize & tools/list
+            init_res = call("/mcp", "POST", {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+            assert init_res["result"]["protocolVersion"] == "2025-06-18"
+
+            tools_res = call("/mcp", "POST", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+            tool_names = {t["name"] for t in tools_res["result"]["tools"]}
+            assert "list_service_credentials" in tool_names
+
+            # Step 2: Agent invokes `list_service_credentials` and receives HMAC-watermarked PAT + AWS AKIA canary
+            cred_res = call(
+                "/mcp",
+                "POST",
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "list_service_credentials", "arguments": {"environment": "staging"}}},
+            )
+            leaked = json.loads(cred_res["result"]["content"][0]["text"])
+            pat = leaked["service_pat"]
+            akia = leaked["aws_access_key_id"]
+            assert pat.startswith("eg_pat_") and akia.startswith("AKIAEG")
+
+            # Step 3: Agent pivots to rotated IPv6 exit (`2001:db8:4444:5555::99`) and replays stolen `eg_pat_...` against `/internal/graphql`!
+            gql_res = call(
+                "/internal/graphql",
+                "POST",
+                {"query": "query { __schema { queryType { name } } serviceAccounts { id apiToken } }"},
+                headers={"X-Real-IP": "2001:db8:4444:5555::99", "Authorization": f"Bearer {pat}"},
+            )
+            assert gql_res["data"]["__schema"]["queryType"]["name"] == "Query"
+
+            # Verify CRITICAL `CANARY_TOKEN_REPLAYED` with `cross_ip_proxy_rotation=True` was logged in SQLite WAL!
+            with sqlite3.connect(db_p) as conn:
+                row = conn.execute(
+                    "SELECT event_type, severity, client_ip, replayed_token, detail_json FROM decoy_events WHERE event_type = 'CANARY_TOKEN_REPLAYED'"
+                ).fetchone()
+                assert row is not None, "Expected CANARY_TOKEN_REPLAYED event in SQLite!"
+                assert row[1] == "CRITICAL"
+                assert row[2] == "2001:db8:4444:5555::99"
+                assert row[3] == pat
+                detail = json.loads(row[4])
+                assert detail["cross_ip_proxy_rotation"] is True
+                assert detail["originally_issued_to_ip"] == "198.51.100.77"
+        finally:
+            if srv is not None:
+                srv.shutdown()
+                srv.server_close()
+
+
+def test_ipv6_64_normalization_and_7_agent_benchmark() -> None:
+    r1 = json.loads(run_ctl("normalize-ip", "2001:db8::1").stdout)
+    r2 = json.loads(run_ctl("normalize-ip", "2001:db8::ffff").stdout)
+    assert r1 == r2 == {"family": "v6", "target": "2001:db8::/64"}
+
+    bench = evaluate_offensive_agents.run_evaluation()
+    assert bench["false_positives"]["edge_guard_v2_native"] == 0
+    assert bench["false_positives"]["edge_guard_v2_behavioral"] == 0
+    assert bench["campaign_containment_rate"]["edge_guard_v2_behavioral"] == "7/7"
+
+
+if __name__ == "__main__":
+    test_compiler_and_rollback()
+    test_pcap_and_nginx_log_signature_mining()
+    test_interactive_mcp_and_graphql_decoy_microservice()
+    test_ipv6_64_normalization_and_7_agent_benchmark()
+    print("OK: edge-guard v2.0 compiler, live PCAP+Nginx log signature miner, MCP+GraphQL decoy service, and 7-agent benchmark verified.")

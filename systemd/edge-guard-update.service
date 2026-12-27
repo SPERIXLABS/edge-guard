@@ -1,0 +1,12 @@
+[Unit]
+Description=edge-guard v2.0 Signature Feed Verification, Compilation & Safe Nginx Reload
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/opt/edge-guard
+ExecStart=/usr/bin/python3 /opt/edge-guard/bin/edge-guard-ctl update --source-feed /opt/edge-guard/signatures/feed.json --source-manifest /opt/edge-guard/signatures/manifest.json --reload-nginx
+PrivateTmp=yes
+ProtectHome=yes

@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic 6-hour signature verification & refresh for edge-guard v2.0
+
+[Timer]
+OnCalendar=*-*-* 00/6:15:00
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

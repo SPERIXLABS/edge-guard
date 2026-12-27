@@ -15,18 +15,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Verify fail2ban filter regexes and config invariants
+      - name: Compile & verify edge-guard v2.0 signature feed, PCAP/log miner, and MCP/GraphQL decoy suite
+        run: |
+          python3 bin/edge-guard-ctl compile
+          python3 tests/test_v2_suite.py
+          python3 tests/evaluate_offensive_agents.py
+      - name: Verify fail2ban filter regexes and v1/v2 backward-compatibility invariants
         run: python3 tests/test_filters.py
       - name: Check Lua syntax
         run: |
           sudo apt-get update -qq && sudo apt-get install -y lua5.4 nginx fail2ban >/dev/null
           luac5.4 -p nginx/lua/scanner-trap.lua
-      - name: Validate Nginx hardening & native scanner-trap configs with nginx -t
+          luac5.4 -p nginx/lua/eg_signatures.lua
+          luac5.4 -p nginx/lua/eg_log_hook.lua
+      - name: Validate Nginx hardening, native scanner-trap & decoy-proxy configs with nginx -t
         run: |
           sudo mkdir -p /tmp/eg-nginx/conf.d /var/log/nginx
           sudo cp nginx/common/00-hardening.conf /tmp/eg-nginx/conf.d/00-hardening.conf
           sudo cp nginx/native/01-scanner-trap.conf /tmp/eg-nginx/conf.d/01-scanner-trap.conf
           sudo cp nginx/native/scanner-trap-snippet.conf /tmp/eg-nginx/scanner-trap-snippet.conf
+          sudo cp nginx/native/decoy-proxy-snippet.conf /tmp/eg-nginx/decoy-proxy-snippet.conf
           cat <<'EOF' | sudo tee /tmp/eg-nginx/nginx.conf >/dev/null
           events {}
           http {
@@ -34,6 +42,7 @@ jobs:
             server {
               listen 8080;
               server_name test.example;
+              include /tmp/eg-nginx/decoy-proxy-snippet.conf;
               include /tmp/eg-nginx/scanner-trap-snippet.conf;
               location / { return 200 "ok"; }
             }
@@ -44,3 +53,5 @@ jobs:
         run: |
           printf '2026/12/26 04:52:27 [error] 4127#4127: *55 [lua] scanner-trap.lua:12: EDGE_GUARD_TRAP reason=secret_dotpath host=example.org method=GET uri=/.env, client: 198.51.100.42, server: example.org\n' > /tmp/lua.log
           fail2ban-regex /tmp/lua.log fail2ban/filter.d/edge-guard-lua.conf | grep -q "1 matched"
+          printf ' 198.51.100.42 "api.example.org" "GET /AGENTS.md HTTP/2.0" 444 "norma/0.4" reason=ai_artifact_probeai_agent_ua\n' > /tmp/native.log
+          fail2ban-regex /tmp/native.log fail2ban/filter.d/edge-guard-native.conf | grep -q "1 matched"
