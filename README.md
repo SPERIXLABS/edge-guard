@@ -1,6 +1,17 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/SPERIXLABS/.github/main/assets/sperixlabs-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/SPERIXLABS/.github/main/assets/sperixlabs-lockup-light.svg">
+    <img alt="SPERIXLABS LTD" src="https://raw.githubusercontent.com/SPERIXLABS/.github/main/assets/sperixlabs-lockup-light.svg" height="36">
+  </picture>
+</p>
+
 # edge-guard
 
-Production Linux & Nginx edge hardening suite by **[SPERIXLABS LTD](https://sperixlabs.org)**—turning passive `404` scanner responses into deterministic, zero-false-positive firewall auto-banning, hardened `systemd` sandboxing, and kernel `sysctl` defense-in-depth.
+Production Linux & Nginx edge hardening suite by **[SPERIXLABS LTD](https://sperixlabs.org)**—turning passive `404` scanner responses into explicit-tag firewall auto-banning that reduces false-positive ban risk versus broad 404 regexes, hardened `systemd` sandboxing, and kernel `sysctl` defense-in-depth.
+
+> [!WARNING]
+> **Safe Defaults Before Enabling:** Add your admin/VPN IPs to `ignoreip` in `/etc/fail2ban/jail.local` and validate filter matches with `fail2ban-regex` before starting jails on a live host so you do not lock yourself out.
 
 ## Why `edge-guard`?
 

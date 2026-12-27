@@ -59,8 +59,6 @@ local blocked_prefixes = {
     "/cgi-bin", "/boaform", "/actuator", "/jolokia", "/h2-console",
     "/telescope", "/horizon", "/_profiler", "/_ignition", "/debug/pprof",
     "/server-status", "/server-info", "/phpinfo", "/info.php", "/shell.php", "/cmd.php",
-    "/swagger", "/openapi.json", "/api-docs", "/api-doc", "/api-documentation",
-    "/api/swagger", "/redoc", "/graphql", "/graphiql", "/explorer",
     "/solr", "/jenkins", "/manager/html", "/invoker", "/autodiscover"
 }
 
@@ -78,9 +76,13 @@ local function check_decoded(u, full_req)
     local low = string.lower(u)
     local low_full = string.lower(full_req)
 
-    if string.find(low, "/%.env", 1, false)
-        or string.find(low, "/%.git", 1, false)
-        or string.find(low, "/%.aws", 1, false) then
+    if string.find(low, "/%.env$", 1, false)
+        or string.find(low, "/%.env%.", 1, false)
+        or string.find(low, "/%.env/", 1, false)
+        or string.find(low, "/%.git$", 1, false)
+        or string.find(low, "/%.git/", 1, false)
+        or string.find(low, "/%.aws$", 1, false)
+        or string.find(low, "/%.aws/", 1, false) then
         return "secret_dotpath"
     end
 
