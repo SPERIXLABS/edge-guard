@@ -14,14 +14,18 @@ Subcommands:
                     LE/BE + microsecond/nanosecond magic, Ethernet/Linux SLL, IPv4/IPv6 + TCP HTTP payloads)
                     to detect OODA bursts, unknown OAST domains, and unblocked probe paths, and auto-propose
                     negative-fixture-validated & ReDoS-checked candidate signatures!
+  - `import-threatdefence`: Stage high-signal HTTP/UA/OAST indicators from MIT-licensed
+                    `ThreatDefence/agentic-attack-detections` CSV as weighted `score` proposals (never auto-bans raw IPs).
   - `normalize-ip`: Normalize IPv4 (/32) or IPv6 (/64) ban targets for nftables/UFW.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import csv
 import hashlib
 import hmac
+import io
 import ipaddress
 import json
 import os
@@ -81,6 +85,35 @@ KNOWN_SAFE_WEBHOOK_HOSTS = {
     "localhost",
     "127.0.0.1",
 }
+
+TD_CONFIDENCE_RANK = {"low": 1, "medium": 2, "high": 3, "critical": 4}
+TD_SAFE_DOMAINS = KNOWN_SAFE_WEBHOOK_HOSTS | {
+    "github.com",
+    "githubusercontent.com",
+    "google.com",
+    "googleapis.com",
+    "amazonaws.com",
+    "microsoft.com",
+    "azure.com",
+    "cloudflare.com",
+    "slack.com",
+    "pypi.org",
+    "npmjs.org",
+    "docker.io",
+}
+GENERIC_UA_SUBSTRINGS = (
+    "mozilla/5.0",
+    "chrome/",
+    "safari/",
+    "firefox/",
+    "edge/",
+    "curl/",
+    "wget/",
+    "python-httpx",
+    "python-requests",
+    "go-http-client",
+    "postman",
+)
 
 
 class ValidationError(RuntimeError):
@@ -784,6 +817,230 @@ def mine_telemetry_and_propose_signatures(
     }
 
 
+def _td_pick_field(row: dict[str, str], keys: tuple[str, ...]) -> str:
+    lowered = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+    for k in keys:
+        if lowered.get(k):
+            return lowered[k]
+    return ""
+
+
+def _is_ip_or_cidr(value: str) -> bool:
+    try:
+        ipaddress.ip_network(value.strip(), strict=False)
+        return True
+    except ValueError:
+        return False
+
+
+def import_threatdefence_csv(
+    feed: dict[str, Any],
+    csv_text: str,
+    min_confidence: str = "medium",
+    max_per_rule: int = 15,
+) -> dict[str, Any]:
+    """
+    Conservatively imports high-signal HTTP/UA/URI/OAST indicators from a MIT-licensed
+    `ThreatDefence/agentic-attack-detections` indicators CSV into STAGED weighted `score`
+    proposals — never auto-importing raw IPs, low-confidence noise, or unvetted instant bans.
+    """
+    min_rank = TD_CONFIDENCE_RANK.get(min_confidence.lower(), 2)
+    existing_compiled = [(s, re.compile(s["pattern"], re.IGNORECASE)) for s in feed["signatures"]]
+    exempt_exact = {e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "exact"}
+    exempt_prefixes = [e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "prefix"]
+
+    stats = {
+        "rows_read": 0,
+        "skipped_raw_ips": 0,
+        "skipped_low_confidence": 0,
+        "skipped_unsupported_type": 0,
+        "skipped_safe_or_generic": 0,
+        "already_covered_by_active_feed": 0,
+    }
+    rejected: list[dict[str, str]] = []
+
+    buckets: dict[str, dict[str, set[str]]] = {
+        "user_agent": collections.defaultdict(set),
+        "uri": collections.defaultdict(set),
+        "domain": collections.defaultdict(set),
+    }
+
+    reader = csv.DictReader(io.StringIO(csv_text))
+    for row in reader:
+        stats["rows_read"] += 1
+        raw_val = _td_pick_field(row, ("value", "indicator", "ioc", "pattern", "match"))
+        if not raw_val:
+            continue
+        raw_type = _td_pick_field(row, ("type", "indicator_type", "ioc_type", "kind", "category")).lower()
+        conf = _td_pick_field(row, ("confidence", "severity", "tier")).lower()
+        framework = _td_pick_field(row, ("framework", "tool", "source", "campaign", "name")) or "ThreatDefence IOC"
+
+        if conf and TD_CONFIDENCE_RANK.get(conf, 0) < min_rank:
+            stats["skipped_low_confidence"] += 1
+            continue
+
+        if raw_type in ("ip", "ipv4", "ipv6", "cidr", "ip_address", "ip-dst", "ip-src", "address") or _is_ip_or_cidr(raw_val):
+            stats["skipped_raw_ips"] += 1
+            continue
+
+        category_key = ""
+        norm_val = raw_val
+        if any(t in raw_type for t in ("user-agent", "user_agent", "ua")):
+            category_key = "user_agent"
+        elif any(t in raw_type for t in ("uri", "path", "endpoint", "url_path")):
+            category_key = "uri"
+        elif any(t in raw_type for t in ("domain", "oast", "callback", "hostname", "host", "fqdn")):
+            category_key = "domain"
+        elif raw_val.startswith("/") and " " not in raw_val:
+            category_key = "uri"
+        elif raw_type == "url" and raw_val.startswith(("http://", "https://")):
+            parsed = urllib.parse.urlparse(raw_val)
+            if parsed.path and len(parsed.path) > 2:
+                category_key = "uri"
+                norm_val = parsed.path
+            else:
+                stats["skipped_unsupported_type"] += 1
+                continue
+        else:
+            stats["skipped_unsupported_type"] += 1
+            continue
+
+        if category_key == "user_agent":
+            low_u = norm_val.lower()
+            if len(norm_val) < 4 or len(norm_val) > 80 or any(g in low_u for g in GENERIC_UA_SUBSTRINGS):
+                stats["skipped_safe_or_generic"] += 1
+                continue
+            if any(rx.search(norm_val) for sig, rx in existing_compiled if sig["target"] == "user_agent"):
+                stats["already_covered_by_active_feed"] += 1
+                continue
+            buckets["user_agent"][norm_val].add(framework)
+
+        elif category_key == "uri":
+            path_only = norm_val.split("?", 1)[0]
+            low_p = path_only.lower()
+            if (
+                not path_only.startswith("/")
+                or len(path_only) < 3
+                or len(path_only) > 96
+                or path_only in PROTECTED_BENIGN_PATHS
+                or low_p in exempt_exact
+                or any(low_p.startswith(p) for p in exempt_prefixes)
+                or not re.fullmatch(r"/[A-Za-z0-9._/%:-]{2,94}", path_only)
+            ):
+                stats["skipped_safe_or_generic"] += 1
+                continue
+            if any(rx.search(path_only) for sig, rx in existing_compiled if sig["target"] in ("uri", "full_request")):
+                stats["already_covered_by_active_feed"] += 1
+                continue
+            buckets["uri"][path_only].add(framework)
+
+        elif category_key == "domain":
+            dom = norm_val.lower().strip().lstrip(".").rstrip("/")
+            if "://" in dom:
+                dom = (urllib.parse.urlparse(dom).hostname or "").lower()
+            dom = dom.split(":", 1)[0]
+            if (
+                "." not in dom
+                or dom in TD_SAFE_DOMAINS
+                or any(dom.endswith("." + sd) for sd in TD_SAFE_DOMAINS)
+                or not re.fullmatch(r"[a-z0-9.-]{4,80}", dom)
+            ):
+                stats["skipped_safe_or_generic"] += 1
+                continue
+            if any(rx.search(dom) for sig, rx in existing_compiled if sig["target"] == "full_request"):
+                stats["already_covered_by_active_feed"] += 1
+                continue
+            buckets["domain"][dom].add(framework)
+
+    proposals: list[dict[str, Any]] = []
+    seq = 1
+
+    def emit_chunks(items_map: dict[str, set[str]], prefix: str, target: str, category: str, weight: int, neg_fixtures: list[str], fmt_pat: Any, fmt_pos: Any) -> None:
+        nonlocal seq
+        keys = sorted(items_map.keys())
+        for i in range(0, len(keys), max_per_rule):
+            chunk = keys[i : i + max_per_rule]
+            sid = f"EG-TD-{prefix}-{seq:03d}"
+            seq += 1
+            pat = fmt_pat(chunk)
+            pos = [fmt_pos(v) for v in chunk]
+            try:
+                check_regex_safety(sid, pat, pos, neg_fixtures)
+            except ValidationError as exc:
+                rejected.append({"id": sid, "reason": str(exc), "values": ", ".join(chunk[:5])})
+                continue
+            tools = sorted({t for v in chunk for t in items_map[v]})
+            proposals.append(
+                {
+                    "id": sid,
+                    "legacy_label": f"td_{prefix.lower()}",
+                    "category": category,
+                    "target": target,
+                    "match_type": "regex_ci",
+                    "pattern": pat,
+                    "weight": weight,
+                    "action": "score",
+                    "tools_covered": tools[:12],
+                    "rationale": (
+                        f"Staged import from ThreatDefence/agentic-attack-detections (MIT) — "
+                        f"{len(chunk)} {category} indicator(s), capped at weighted score (+{weight}) for zero-FP review."
+                    ),
+                    "positive_fixtures": pos,
+                    "negative_fixtures": neg_fixtures,
+                }
+            )
+
+    emit_chunks(
+        buckets["user_agent"],
+        prefix="UA",
+        target="user_agent",
+        category="td_agent_ua",
+        weight=45,
+        neg_fixtures=[
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36",
+            "curl/8.11.0",
+            "python-httpx/0.28.1",
+        ],
+        fmt_pat=lambda c: "(?:" + "|".join(re.escape(v) for v in c) + ")",
+        fmt_pos=lambda v: v,
+    )
+    emit_chunks(
+        buckets["uri"],
+        prefix="URI",
+        target="uri",
+        category="td_recon_path",
+        weight=30,
+        neg_fixtures=list(PROTECTED_BENIGN_PATHS[:10]),
+        fmt_pat=lambda c: "^/(?:" + "|".join(re.escape(v.lstrip("/")) for v in c) + ")(?:/|\?|$)",
+        fmt_pos=lambda v: v,
+    )
+    emit_chunks(
+        buckets["domain"],
+        prefix="OAST",
+        target="full_request",
+        category="td_oast_domain",
+        weight=40,
+        neg_fixtures=[
+            "/api/v1/webhook?provider=slack-enterprise",
+            "/docs/webhooks-guide",
+            "/healthz",
+            "/login",
+        ],
+        fmt_pat=lambda c: r"(?:\b(?:[a-z0-9-]+\.)?(?:" + "|".join(re.escape(v) for v in c) + r")\b)",
+        fmt_pos=lambda v: f"/api/v1/webhook?target=probe.{v}",
+    )
+
+    return {
+        "source": "ThreatDefence/agentic-attack-detections (MIT)",
+        "mode": "stage_only",
+        "min_confidence": min_confidence,
+        "stats": stats,
+        "rejected_candidates": rejected,
+        "proposed_signatures_count": len(proposals),
+        "proposed_signatures": proposals,
+    }
+
+
 def write_signed_feed(feed: dict[str, Any], feed_path: pathlib.Path, manifest_path: pathlib.Path) -> None:
     feed_bytes = json.dumps(feed, indent=2).encode("utf-8") + b"\n"
     feed_path.write_bytes(feed_bytes)
@@ -1110,6 +1367,39 @@ def cmd_update(args: argparse.Namespace, quiet: bool = False) -> int:
     return 0
 
 
+def cmd_import_threatdefence(args: argparse.Namespace) -> int:
+    feed_path = pathlib.Path(args.feed).resolve()
+    manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else DEFAULT_MANIFEST
+    feed = load_and_verify_feed(feed_path, manifest_path if manifest_path.exists() else None)
+
+    if args.csv:
+        csv_path = pathlib.Path(args.csv).resolve()
+        if not csv_path.exists():
+            raise ValidationError(f"ThreatDefence CSV not found: {csv_path}")
+        csv_text = csv_path.read_text(encoding="utf-8", errors="replace")
+    elif args.url:
+        if not args.url.startswith("https://"):
+            raise ValidationError("ThreatDefence --url must use https://")
+        req = urllib.request.Request(args.url, headers={"User-Agent": "edge-guard-ctl/2.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            csv_text = resp.read().decode("utf-8", errors="replace")
+    else:
+        raise ValidationError("Provide either --csv <path> or --url <https://...> for ThreatDefence indicators.")
+
+    report = import_threatdefence_csv(
+        feed,
+        csv_text=csv_text,
+        min_confidence=args.min_confidence,
+        max_per_rule=args.max_per_rule,
+    )
+    if args.out_proposals:
+        out_p = pathlib.Path(args.out_proposals).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="edge-guard-ctl", description="edge-guard v2.0 compiler, telemetry miner & updater")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1158,6 +1448,19 @@ def build_parser() -> argparse.ArgumentParser:
     c_upd.add_argument("--root", default=str(ROOT))
     c_upd.add_argument("--reload-nginx", action="store_true")
     c_upd.set_defaults(func=cmd_update)
+
+    c_td = sub.add_parser(
+        "import-threatdefence",
+        help="Stage HTTP/UA/OAST candidates from MIT-licensed ThreatDefence/agentic-attack-detections CSV",
+    )
+    c_td.add_argument("--csv", default="", help="Local path to ThreatDefence iocs/indicators.csv")
+    c_td.add_argument("--url", default="", help="Optional HTTPS URL to an indicators.csv feed")
+    c_td.add_argument("--feed", default=str(DEFAULT_FEED))
+    c_td.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_td.add_argument("--min-confidence", choices=["low", "medium", "high"], default="medium")
+    c_td.add_argument("--max-per-rule", type=int, default=15)
+    c_td.add_argument("--out-proposals", default="", help="Write staged proposals JSON (approve later via `edge-guard-ctl approve`)")
+    c_td.set_defaults(func=cmd_import_threatdefence)
 
     c_norm = sub.add_parser("normalize-ip", help="Normalize IPv4 (/32) or IPv6 (/64) ban target")
     c_norm.add_argument("ip")

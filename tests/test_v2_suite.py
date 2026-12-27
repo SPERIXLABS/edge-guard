@@ -409,10 +409,71 @@ def test_mode1_approve_and_mode2_auto_anti_poisoning() -> None:
             pass
 
 
+def test_import_threatdefence_staged_filtering() -> None:
+    import shutil
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        csv_file = tdir / "indicators.csv"
+        prop_file = tdir / "td-proposals.json"
+        csv_file.write_text(
+            "\n".join(
+                [
+                    "type,value,framework,confidence",
+                    "ip,203.0.113.10,ARTEX,high",
+                    "ipv6,2001:db8::42,ARTEX,high",
+                    "user_agent,artex-enrich/1.0,ARTEX,high",
+                    "user_agent,Mozilla/5.0 (compatible; generic),PentestGPT,high",
+                    "user_agent,cairn-agent/2.1,Cairn,high",
+                    "user_agent,hexstrike-low/0.1,HexStrike,low",
+                    "uri,/openapi.json,Strix,high",
+                    "uri,/.well-known/acme-challenge/tok,Strix,high",
+                    "uri,/pentagi/v1/dispatch,PentAGI,medium",
+                    "domain,api.github.com,Cairn,high",
+                    "domain,cb-td-2027.example-oast.net,RedAmon,high",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        res = run_ctl(
+            "import-threatdefence",
+            "--csv", str(csv_file),
+            "--min-confidence", "medium",
+            "--out-proposals", str(prop_file),
+        )
+        assert res.returncode == 0, f"ThreatDefence import failed: {res.stderr}"
+        rep = json.loads(res.stdout)
+        assert rep["source"] == "ThreatDefence/agentic-attack-detections (MIT)"
+        assert rep["mode"] == "stage_only"
+        assert rep["stats"]["skipped_raw_ips"] == 2
+        assert rep["stats"]["skipped_low_confidence"] == 1
+        assert rep["stats"]["already_covered_by_active_feed"] == 1
+        assert rep["stats"]["skipped_safe_or_generic"] == 4
+        assert rep["proposed_signatures_count"] == 3
+
+        cats = {s["category"] for s in rep["proposed_signatures"]}
+        assert cats == {"td_agent_ua", "td_recon_path", "td_oast_domain"}
+        for sig in rep["proposed_signatures"]:
+            assert sig["action"] == "score", f"Expected score-only staged rule, got {sig['action']}"
+
+        # Verify staged proposals can be cleanly approved into an isolated feed copy
+        sandbox_root = tdir / "eg_td"
+        shutil.copytree(ROOT / "signatures", sandbox_root / "signatures")
+        shutil.copytree(ROOT / "nginx", sandbox_root / "nginx")
+        shutil.copytree(ROOT / "firewall", sandbox_root / "firewall")
+        shutil.copytree(ROOT / "coraza", sandbox_root / "coraza")
+        r_app = run_ctl("approve", "--root", str(sandbox_root), "--proposals", str(prop_file))
+        assert r_app.returncode == 0, f"Approve of ThreatDefence proposals failed: {r_app.stderr}"
+        assert json.loads(r_app.stdout)["signatures_added"] == 3
+
+
 if __name__ == "__main__":
     test_mode1_approve_and_mode2_auto_anti_poisoning()
+    test_import_threatdefence_staged_filtering()
     test_compiler_and_rollback()
     test_pcap_and_nginx_log_signature_mining()
     test_interactive_mcp_and_graphql_decoy_microservice()
     test_ipv6_64_normalization_and_7_agent_benchmark()
-    print("OK: edge-guard v2.0 compiler, live PCAP+Nginx log signature miner, MCP+GraphQL decoy service, and 7-agent benchmark verified.")
+    print("OK: edge-guard v2.0 compiler, live PCAP+Nginx log signature miner, ThreatDefence staged importer, MCP+GraphQL decoy service, and 7-agent benchmark verified.")

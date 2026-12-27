@@ -111,6 +111,25 @@ python3 bin/edge-guard-ctl mine \
   --out-proposals state/proposed-signatures.json
 ```
 
+## Works With: Enterprise SIEM & Cloud Detection
+
+`edge-guard` focuses on **inline Linux, Nginx, OpenResty, and host-level enforcement** (zero-FP blocking, IPv6 `/64` containment, and interactive MCP/GraphQL canary decoys). For enterprise SOC teams running Sentinel, Defender XDR, Splunk, Elastic, Suricata, Zeek, or cloud-identity decoys, pair it with the MIT-licensed `ThreatDefence/agentic-attack-detections` repository.
+
+You can stage high-signal HTTP User-Agent, recon path, and OAST domain indicators as **weighted `score` proposals** (raw IPs and low-confidence rows are skipped automatically, and every rule passes the `<25ms` ReDoS and negative-fixture gates before review):
+
+```bash
+# Stage candidates from a local ThreatDefence iocs/indicators.csv (or pass --url <https://...>)
+python3 bin/edge-guard-ctl import-threatdefence \
+  --csv /path/to/agentic-attack-detections/iocs/indicators.csv \
+  --min-confidence medium \
+  --out-proposals state/threatdefence-proposals.json
+
+# Review the JSON, then approve & atomically apply selected or all rules
+sudo bin/edge-guard-ctl approve \
+  --proposals state/threatdefence-proposals.json \
+  --reload-nginx
+```
+
 ## License
 
 MIT License — Copyright (c) 2026 SPERIXLABS LTD.
