@@ -1,9 +1,9 @@
 {
   "channel": "stable",
-  "feed_version": "2026.12.27-v2.0",
-  "updated_at": "2026-12-27T20:05:00Z",
+  "feed_version": "2026.12.28-v2.1",
+  "updated_at": "2026-12-28T23:02:00Z",
   "feed_file": "feed.json",
-  "sha256": "7c4d75b85d664f1748a466ffd300485c014d75f08b2c0e41793bddbfc825f897",
+  "sha256": "3a45fd412104686b52c314062e73fe7ffcee31f920db19aa1bf8b4e2a6b01195",
   "hmac_key_id": "sperixlabs-edge-guard-v2",
-  "hmac_sha256": "d35f7e5b4872103d4f4ac3d3cf47d82419cb55ca4516ab5067c63fcac70e26a0"
+  "hmac_sha256": "96a30f2ea2d99ac513742cd7a865341f0bebd6b74cea3cecbb9b38a89fa8a74c"
 }

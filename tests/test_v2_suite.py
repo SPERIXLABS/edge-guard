@@ -129,7 +129,7 @@ def test_pcap_and_nginx_log_signature_mining() -> None:
 
         _build_synthetic_pcap(pcap_file)
         log_lines = [
-            f'203.0.113.77 - - [27/Dec/2026:20:01:0{i} +0000] "GET /api/debug/agent-secrets.bak2 HTTP/2.0" 404 153 "-" "rogue-pentest-bot/0.9"'
+            f'203.0.113.77 - - [27/Dec/2026:20:01:0{i} +0000] "GET /api/debug/agent-secrets.novel27 HTTP/2.0" 404 153 "-" "rogue-pentest-bot/0.9"'
             for i in range(4)
         ] + [
             # Benign 404s on /graphql or normal browsers must NOT produce false-positive blocks
@@ -161,7 +161,7 @@ def test_pcap_and_nginx_log_signature_mining() -> None:
         all_patterns = [re.compile(s["pattern"], re.IGNORECASE) for s in rep["proposed_signatures"]]
         assert any(rx.search("http://run1.evil-oast-2027.org/hit") for rx in all_patterns)
         assert any(rx.search("/_internal/llm-keys.json") for rx in all_patterns)
-        assert any(rx.search("/api/debug/agent-secrets.bak2") for rx in all_patterns)
+        assert any(rx.search("/api/debug/agent-secrets.novel27") for rx in all_patterns)
         assert any(rx.search("phantom-crawler/3.1") for rx in all_patterns)
         assert any(rx.search("rogue-pentest-bot/0.9") for rx in all_patterns)
 
