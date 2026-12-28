@@ -374,7 +374,7 @@ def compile_lua_tables(feed: dict[str, Any], root_dir: pathlib.Path) -> None:
         lines.append(f"        id = {json.dumps(sig['id'])},")
         lines.append(f"        category = {json.dumps(sig['category'])},")
         lines.append(f"        target = {json.dumps(sig['target'])},")
-        lines.append(f"        pattern = {json.dumps(sig['pattern'])},")
+        lines.append(f"        pattern = {json.dumps(sig['pattern'], ensure_ascii=False)},")
         lines.append(f"        weight = {int(sig['weight'])},")
         lines.append(f"        action = {json.dumps(sig['action'])},")
         lines.append("    },")
@@ -551,7 +551,7 @@ def compile_traefik_go(feed: dict[str, Any], out_dir: pathlib.Path, pkg_name: st
         lines.append(f"\t\tCategory:  {json.dumps(sig['category'])},")
         lines.append(f"\t\tTarget:    {json.dumps(sig['target'])},")
         lines.append(f"\t\tMatchType: {json.dumps(sig['match_type'])},")
-        lines.append(f"\t\tPattern:   {json.dumps(sig['pattern'])},")
+        lines.append(f"\t\tPattern:   {json.dumps(sig['pattern'], ensure_ascii=False)},")
         lines.append(f"\t\tWeight:    {int(sig['weight'])},")
         lines.append(f"\t\tAction:    {json.dumps(sig['action'])},")
         lines.append("\t\tPositiveFixtures: []string{")
@@ -1137,7 +1137,7 @@ def import_threatdefence_csv(
         category="td_recon_path",
         weight=30,
         neg_fixtures=list(PROTECTED_BENIGN_PATHS[:10]),
-        fmt_pat=lambda c: "^/(?:" + "|".join(re.escape(v.lstrip("/")) for v in c) + ")(?:/|\?|$)",
+        fmt_pat=lambda c: "^/(?:" + "|".join(re.escape(v.lstrip("/")) for v in c) + r")(?:/|\?|$)",
         fmt_pos=lambda v: v,
     )
     emit_chunks(
@@ -1168,7 +1168,7 @@ def import_threatdefence_csv(
 
 
 def write_signed_feed(feed: dict[str, Any], feed_path: pathlib.Path, manifest_path: pathlib.Path) -> None:
-    feed_bytes = json.dumps(feed, indent=2).encode("utf-8") + b"\n"
+    feed_bytes = (json.dumps(feed, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     feed_path.write_bytes(feed_bytes)
     manifest = {
         "channel": "stable",

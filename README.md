@@ -6,16 +6,16 @@
   </picture>
 </p>
 
-# edge-guard v2.0
+# edge-guard
 
 Production Linux, Nginx, OpenResty & Counter-AI Deception Hardening Suite by **[SPERIXLABS LTD](https://sperixlabs.org)** — upgrading passive `404` scanner handling into **multi-signal autonomous AI agent detection**, **interactive MCP & GraphQL canary deception**, **live PCAP & Nginx log signature auto-proposal**, **IPv6 `/64` `nftables`/`ufw` quarantine**, hardened `systemd` sandboxing, and kernel `sysctl` defense-in-depth.
 
 > [!WARNING]
 > **Safe Defaults Before Enabling:** Add your admin/VPN IPs to `ignoreip` in `/etc/fail2ban/jail.local` and validate filter matches with `fail2ban-regex` before starting jails on a live host so you do not lock yourself out.
 
-## What's New in `edge-guard` v2.0 (Zero-Breakage Upgrade)
+## Architecture & Capabilities
 
-`edge-guard` v2.0 is **100% backward-compatible** with v1.x Nginx snippets, log formats, and `fail2ban` filters (`edge-guard-lua` and `edge-guard-native`), while closing the evasion gaps exploited by 2026 autonomous LLM hacking harnesses (**ARTEX**, **ARTEX-Ultra**, **Decepticon**, **Plumb**, **Strix**, **Shannon**, and **REA**):
+`edge-guard` is **100% backward-compatible** with legacy Nginx snippets, log formats, and `fail2ban` filters (`edge-guard-lua` and `edge-guard-native`), while closing the evasion gaps exploited by autonomous LLM hacking harnesses (**ARTEX**, **ARTEX-Ultra**, **AntiFox / ScopeWeaver**, **Decepticon**, **Plumb**, **Strix**, **Shannon**, **REA**, **HexStrike**, **CyberStrikeAI**, **RedAmon**, and **BugTraceAI**):
 
 1. **Signed Multi-Target Signature Compiler (`bin/edge-guard-ctl`):**
    - Compiles `signatures/feed.json` (verified via detached SHA-256 + HMAC-SHA256 `signatures/manifest.json`, positive/negative fixtures, and a `<25ms` ReDoS budget) deterministically into **Nginx Native `map` configs**, **OpenResty/Lua tables**, **Coraza/ModSecurity `SecRule`s (`994000–994999`)**, and **`nftables` IPv4 `/32` + IPv6 `/64` interval sets**.
@@ -29,11 +29,11 @@ Production Linux, Nginx, OpenResty & Counter-AI Deception Hardening Suite by **[
 4. **Live PCAP & Nginx Log Signature Miner (`edge-guard-ctl mine`):**
    - Ingests live/rotated Nginx combined or JSON logs (`--log`) and raw `.pcap` captures (`--pcap`, supporting IPv4/IPv6 Ethernet & Linux SLL HTTP streams) to cluster unblocked `4xx` OODA bursts, extract novel OAST callback domains, and auto-propose negative-fixture-verified signatures.
 
-## Benchmark: v1.0 Baseline vs. v2.0 Counter-AI Suite
+## Benchmark: Static Baseline vs. Behavioral Counter-AI Suite
 
 Verified via `python3 tests/evaluate_offensive_agents.py` across **36 multi-stage offensive AI events** and **10 benign production checks** (ACME HTTP-01, `security.txt`, single `/openapi.json` & `/graphql` queries, Slack webhooks, valid RS256 JWT, and single DevTools `.js.map`):
 
-| Metric | `edge-guard` v1.0 | `edge-guard` v2.0 (Nginx Native) | `edge-guard` v2.0 (Lua Behavioral + `/64` `nftables`) |
+| Metric | Legacy Static Baseline | `edge-guard` (Nginx Native) | `edge-guard` (Lua Behavioral + `/64` `nftables`) |
 | :--- | ---: | ---: | ---: |
 | **Per-Request Attack Detection Rate** | 2.8% | 44.4% | **86.1%** |
 | **Full Campaign Containment (7 AI Harnesses)** | 1/7 | **7/7** | **7/7** |
