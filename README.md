@@ -130,6 +130,14 @@ sudo bin/edge-guard-ctl approve \
   --reload-nginx
 ```
 
+### Traefik Proxy Companion Plugin (`edge-guard-traefik`)
+
+For Kubernetes, Docker, and Traefik v2.11+ / v3.x deployments, `edge-guard-ctl` also compiles `signatures/feed.json` directly into a zero-dependency Go/Yaegi `rules_gen.go` package for the companion `SPERIXLABS/edge-guard-traefik` middleware plugin:
+
+```bash
+python3 bin/edge-guard-ctl compile --traefik-out <path/to/edge-guard-traefik>
+```
+
 ## License
 
 MIT License — Copyright (c) 2026 SPERIXLABS LTD.

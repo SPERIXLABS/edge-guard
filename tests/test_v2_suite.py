@@ -469,11 +469,25 @@ def test_import_threatdefence_staged_filtering() -> None:
         assert json.loads(r_app.stdout)["signatures_added"] == 3
 
 
+def test_traefik_go_compiler_target() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tf_dir = pathlib.Path(tmp) / "traefik_pkg"
+        res = run_ctl("compile", "--traefik-out", str(tf_dir))
+        assert res.returncode == 0, f"Traefik Go compile failed: {res.stderr}"
+        payload = json.loads(res.stdout)
+        gen_file = pathlib.Path(payload["traefik_rules_file"])
+        assert gen_file.exists() and gen_file.name == "rules_gen.go"
+        src = gen_file.read_text(encoding="utf-8")
+        assert "package edge_guard_traefik" in src
+        assert "DefaultSignatures" in src and "EG-AI-UA-001" in src and "EG-DECOY-CANARY-010" in src
+
+
 if __name__ == "__main__":
     test_mode1_approve_and_mode2_auto_anti_poisoning()
     test_import_threatdefence_staged_filtering()
+    test_traefik_go_compiler_target()
     test_compiler_and_rollback()
     test_pcap_and_nginx_log_signature_mining()
     test_interactive_mcp_and_graphql_decoy_microservice()
     test_ipv6_64_normalization_and_7_agent_benchmark()
-    print("OK: edge-guard v2.0 compiler, live PCAP+Nginx log signature miner, ThreatDefence staged importer, MCP+GraphQL decoy service, and 7-agent benchmark verified.")
+    print("OK: edge-guard v2.0 compiler (Nginx/Lua/Coraza/nftables/Traefik), live PCAP+Nginx log signature miner, ThreatDefence staged importer, MCP+GraphQL decoy service, and 7-agent benchmark verified.")
