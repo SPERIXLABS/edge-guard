@@ -149,6 +149,23 @@ if ok_sigs and type(sigs_mod) == "table" and sigs_mod.signatures and ngx.re then
     end
 
     if dict then
+        -- Synchronized state-mutating race-burst detector (counters H1 last-byte / H2 single-packet waves)
+        local rb_count = policy.race_burst_count or 6
+        local rb_win_s = math.max(1, math.ceil((policy.race_burst_window_ms or 1000) / 1000.0))
+        local rb_bonus = policy.race_burst_score_bonus or 100
+        local rb_exempt = policy.race_burst_exempt and policy.race_burst_exempt[low_uri_only]
+        if rb_count > 0 and (method == "POST" or method == "PUT" or method == "PATCH" or method == "DELETE") and not rb_exempt then
+            local rkey = "race:" .. bucket .. ":" .. method .. ":" .. string.sub(low_uri_only, 1, 96)
+            local r_hits = dict:incr(rkey, 1, 0, rb_win_s) or 1
+            if r_hits >= rb_count then
+                cur_score = add_score(rb_bonus)
+                if not matched_id then
+                    matched_id = "EG-BEHAVIOR-RACE-BURST"
+                    matched_act = "ban"
+                end
+            end
+        end
+
         local err_burst = dict:get("err4xx:" .. bucket) or 0
         if err_burst >= policy.ooda_burst_4xx_count then
             cur_score = add_score(policy.ooda_burst_score_bonus)

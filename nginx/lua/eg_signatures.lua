@@ -11,6 +11,12 @@ _M.policy = {
     ooda_burst_4xx_count = 12,
     ooda_burst_window_seconds = 25,
     ooda_burst_score_bonus = 45,
+    race_burst_count = 6,
+    race_burst_window_ms = 1000,
+    race_burst_score_bonus = 100,
+    auth_churn_tokens = 4,
+    auth_churn_window_seconds = 30,
+    auth_churn_score_bonus = 65,
     programmatic_client_ua_regex = "(?:Go-http-client/|python-httpx/|python-requests/|aiohttp/|HeadlessChrome/)",
     programmatic_client_score_bonus = 20,
     ja4_score_bonus = 35,
@@ -19,6 +25,9 @@ _M.policy = {
         ["t13d3013h1_1d37bd780c83_8537cf56674e"] = true,
         ["t13d3013h2_1d37bd780c83_8537cf56674e"] = true,
         ["t13d3014h1_1d37bd780c83_5ae85263eb3b"] = true,
+    },
+    race_burst_exempt = {
+        ["/graphql"] = true,
     },
 }
 _M.exempt_exact = {
@@ -36,7 +45,7 @@ _M.signatures = {
         id = "EG-AI-UA-001",
         category = "ai_offensive_harness",
         target = "user_agent",
-        pattern = "(?:artex[-_ ](?:pentest|auth[-_ ]pentest|selfupdate|recon|agent|enrich|judge[-_a-z0-9]{1,24})|antifox[-_ ]enrich|\\bscopeweaver\\b|spa[-_ ]api[-_ ]recon|verify[-_ ]911[-_ ]probe|\\bnorma/\\d+\\.|\\bartex/\\d+\\.|hexstrike-(?:http-framework|browseragent)/[0-9.]+|cyberstrikeai-webshell/[0-9.]+)",
+        pattern = "(?:artex[-_ ](?:pentest|auth[-_ ]pentest|assessment|selfupdate|recon|agent|enrich|judge[-_a-z0-9]{1,24})|antifox[-_ ]enrich|\\bscopeweaver\\b|spa[-_ ]api[-_ ]recon|verify[-_ ]911[-_ ]probe|\\bnorma/\\d+\\.|\\bartex/\\d+\\.|hexstrike-(?:http-framework|browseragent)/[0-9.]+|cyberstrikeai-webshell/[0-9.]+)",
         weight = 100,
         action = "ban",
     },

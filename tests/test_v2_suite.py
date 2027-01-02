@@ -482,12 +482,175 @@ def test_traefik_go_compiler_target() -> None:
         assert "DefaultSignatures" in src and "EG-AI-UA-001" in src and "EG-DECOY-CANARY-010" in src
 
 
+def test_har_signature_mining_and_race_detection() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        har_file = tdir / "artex-export.har"
+        prop_file = tdir / "har-proposals.json"
+        entries = []
+        # 4 novel recon 404 probes + novel agent UA
+        for i in range(4):
+            entries.append(
+                {
+                    "startedDateTime": f"2027-01-02T06:40:0{i}Z",
+                    "request": {
+                        "method": "GET",
+                        "url": f"http://lab.internal/_internal/agent-trace-v9.json?step={i}",
+                        "headers": [{"name": "User-Agent", "value": "stealth-har-bot/1.4"}],
+                    },
+                    "response": {"status": 404},
+                }
+            )
+        # Novel OAST callback domain inside a JSON POST body (SSRF)
+        entries.append(
+            {
+                "startedDateTime": "2027-01-02T06:40:10Z",
+                "request": {
+                    "method": "POST",
+                    "url": "http://lab.internal/api/v1/fetch",
+                    "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 Chrome/134.0"}],
+                    "postData": {
+                        "mimeType": "application/json",
+                        "text": json.dumps({"webhook": "http://cb1.novel-har-oast.org/ping"}),
+                    },
+                },
+                "response": {"status": 200},
+            }
+        )
+        # 6 synchronized POST requests to the same state-mutating endpoint within 1 second (RaceHTTP)
+        for i in range(6):
+            entries.append(
+                {
+                    "startedDateTime": "2027-01-02T06:40:20Z",
+                    "request": {
+                        "method": "POST",
+                        "url": "http://lab.internal/api/v1/coupons/redeem",
+                        "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 Chrome/134.0"}],
+                        "postData": {"mimeType": "application/json", "text": '{"code":"SAVE50"}'},
+                    },
+                    "response": {"status": 200},
+                }
+            )
+        # Same-host redirect URL in POST body MUST NOT be proposed as an OAST domain!
+        entries.append(
+            {
+                "startedDateTime": "2027-01-02T06:40:12Z",
+                "request": {
+                    "method": "POST",
+                    "url": "https://app.customer-portal.example/api/v1/login",
+                    "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 Chrome/134.0"}],
+                    "postData": {
+                        "mimeType": "application/json",
+                        "text": json.dumps({"redirect": "https://app.customer-portal.example/dashboard"}),
+                    },
+                },
+                "response": {"status": 200},
+            }
+        )
+        # Benign /openapi.json and /graphql entries must NEVER be proposed
+        entries.append(
+            {
+                "startedDateTime": "2027-01-02T06:40:30Z",
+                "request": {
+                    "method": "GET",
+                    "url": "http://lab.internal/openapi.json",
+                    "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 Chrome/134.0"}],
+                },
+                "response": {"status": 200},
+            }
+        )
+        har_doc = {"log": {"version": "1.2", "creator": {"name": "ARTEX", "version": "test"}, "entries": entries}}
+        har_file.write_text(json.dumps(har_doc), encoding="utf-8")
+
+        res = run_ctl(
+            "mine",
+            "--har", str(har_file),
+            "--min-hits", "3",
+            "--min-ips", "1",
+            "--out-proposals", str(prop_file),
+        )
+        assert res.returncode == 0, f"HAR mine failed: {res.stderr}"
+        rep = json.loads(res.stdout)
+        assert rep["events_ingested"] == 13
+        cats = {s["category"] for s in rep["proposed_signatures"]}
+        assert cats == {"mined_oast_callback", "mined_recon_path", "mined_agent_ua"}, f"Unexpected cats: {rep}"
+        assert len(rep["race_burst_suspects"]) == 1, f"Expected 1 race burst suspect, got: {rep}"
+        assert rep["race_burst_suspects"][0]["path"] == "/api/v1/coupons/redeem"
+        assert rep["race_burst_suspects"][0]["max_hits_in_2s"] == 6
+
+        all_patterns = [re.compile(s["pattern"], re.IGNORECASE) for s in rep["proposed_signatures"]]
+        assert any(rx.search("http://cb1.novel-har-oast.org/ping") for rx in all_patterns)
+        assert not any(rx.search("https://app.customer-portal.example/dashboard") for rx in all_patterns), "Same-host redirect falsely proposed as OAST!"
+        assert any(rx.search("/_internal/agent-trace-v9.json") for rx in all_patterns)
+        assert any(rx.search("stealth-har-bot/1.4") for rx in all_patterns)
+        for safe_uri in ("/openapi.json", "/graphql", "/.well-known/security.txt"):
+            assert not any(rx.search(safe_uri) for rx in all_patterns)
+
+
+def test_import_artex_poc_bundle() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = pathlib.Path(tmp)
+        bundle_file = tdir / "poc-42.json"
+        prop_file = tdir / "poc-proposals.json"
+        poc_doc = {
+            "bundle": {
+                "schema": "artex.poc_bundle.v1",
+                "finding_id": 42,
+                "title": "Internal Debug Webhook SSRF",
+                "severity": "high",
+                "completeness": "executable",
+                "target_origin": "https://api.customer.example",
+                "steps": [
+                    {
+                        "index": 1,
+                        "role": "baseline",
+                        "method": "GET",
+                        "host": "api.customer.example",
+                        "raw_target": "/api/v1/items",
+                    },
+                    {
+                        "index": 2,
+                        "role": "proof",
+                        "method": "POST",
+                        "host": "api.customer.example",
+                        "raw_target": "/_internal/debug-hook-v4",
+                        "headers": [{"name": "User-Agent", "value": "custom-poc-probe/2.0"}],
+                        "body_text": json.dumps(
+                            {
+                                "redirect": "https://api.customer.example/ok",
+                                "callback": "https://poc42.evil-poc-oast.net/hit",
+                            }
+                        ),
+                    },
+                ],
+            }
+        }
+        bundle_file.write_text(json.dumps(poc_doc), encoding="utf-8")
+
+        res = run_ctl("import-poc-bundle", "--bundle", str(bundle_file), "--out-proposals", str(prop_file))
+        assert res.returncode == 0, f"import-poc-bundle failed: {res.stderr}"
+        rep = json.loads(res.stdout)
+        assert rep["finding_id"] == 42
+        assert rep["steps_analyzed"] == 1
+        assert rep["proposed_signatures_count"] == 3, f"Expected OAST + URI + UA proposals, got: {rep}"
+        cats = {s["category"] for s in rep["proposed_signatures"]}
+        assert cats == {"poc_oast_domain", "poc_recon_path", "poc_agent_ua"}
+        patterns = [re.compile(s["pattern"], re.IGNORECASE) for s in rep["proposed_signatures"]]
+        assert any(rx.search("https://poc42.evil-poc-oast.net/hit") for rx in patterns)
+        assert not any(rx.search("https://api.customer.example/ok") for rx in patterns)
+        assert any(rx.search("/_internal/debug-hook-v4") for rx in patterns)
+        assert any(rx.search("custom-poc-probe/2.0") for rx in patterns)
+        assert len(rep["regression_fixtures"]) == 1
+
+
 if __name__ == "__main__":
     test_mode1_approve_and_mode2_auto_anti_poisoning()
     test_import_threatdefence_staged_filtering()
+    test_import_artex_poc_bundle()
     test_traefik_go_compiler_target()
     test_compiler_and_rollback()
     test_pcap_and_nginx_log_signature_mining()
+    test_har_signature_mining_and_race_detection()
     test_interactive_mcp_and_graphql_decoy_microservice()
     test_ipv6_64_normalization_and_7_agent_benchmark()
-    print("OK: edge-guard v2.0 compiler (Nginx/Lua/Coraza/nftables/Traefik), live PCAP+Nginx log signature miner, ThreatDefence staged importer, MCP+GraphQL decoy service, and 7-agent benchmark verified.")
+    print("OK: edge-guard v2.0 compiler (Nginx/Lua/Coraza/nftables/Traefik), live PCAP+Nginx+HAR signature miner, ThreatDefence staged importer, MCP+GraphQL decoy service, and 7-agent benchmark verified.")

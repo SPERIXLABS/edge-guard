@@ -104,10 +104,11 @@ sudo /opt/edge-guard/bin/edge-guard-ctl approve \
   --proposals /var/lib/edge-guard/proposals/proposals-latest.json \
   --reload-nginx
 
-# Or run an ad-hoc manual scan across Nginx logs + raw tcpdump PCAPs:
+# Or run an ad-hoc manual scan across Nginx logs, raw tcpdump PCAPs, and/or HAR 1.2 exports (e.g. ARTEX /api/traffic/export/har):
 python3 bin/edge-guard-ctl mine \
   --log /var/log/nginx/access.log \
   --pcap /var/captures/edge-ingress.pcap \
+  --har /tmp/artex-traffic.har \
   --out-proposals state/proposed-signatures.json
 ```
 

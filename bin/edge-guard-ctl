@@ -22,8 +22,10 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import base64
 import collections
 import csv
+import datetime
 import hashlib
 import hmac
 import io
@@ -354,6 +356,10 @@ def compile_lua_tables(feed: dict[str, Any], root_dir: pathlib.Path) -> None:
     for h in pol["ja4_watch_hashes"]:
         lines.append(f"        [{json.dumps(h)}] = true,")
     lines.append("    },")
+    lines.append("    race_burst_exempt = {")
+    for pth in pol.get("race_burst_exempt_paths", ["/graphql"]):
+        lines.append(f"        [{json.dumps(pth.lower())}] = true,")
+    lines.append("    },")
     lines.append("}")
 
     lines.append("_M.exempt_exact = {")
@@ -477,6 +483,12 @@ def compile_traefik_go(feed: dict[str, Any], out_dir: pathlib.Path, pkg_name: st
         "\tOODABurst4xxCount            int",
         "\tOODABurstWindowSeconds       int",
         "\tOODABurstScoreBonus          int",
+        "\tRaceBurstCount               int",
+        "\tRaceBurstWindowMs            int",
+        "\tRaceBurstScoreBonus          int",
+        "\tAuthChurnTokens              int",
+        "\tAuthChurnWindowSeconds       int",
+        "\tAuthChurnScoreBonus          int",
         "\tProgrammaticClientUARegex    string",
         "\tProgrammaticClientScoreBonus int",
         "\tJA4WatchHashes               []string",
@@ -508,6 +520,12 @@ def compile_traefik_go(feed: dict[str, Any], out_dir: pathlib.Path, pkg_name: st
         f"\tOODABurst4xxCount:            {int(pol['ooda_burst_4xx_count'])},",
         f"\tOODABurstWindowSeconds:       {int(pol['ooda_burst_window_seconds'])},",
         f"\tOODABurstScoreBonus:          {int(pol['ooda_burst_score_bonus'])},",
+        f"\tRaceBurstCount:               {int(pol.get('race_burst_count', 6))},",
+        f"\tRaceBurstWindowMs:            {int(pol.get('race_burst_window_ms', 1000))},",
+        f"\tRaceBurstScoreBonus:          {int(pol.get('race_burst_score_bonus', 100))},",
+        f"\tAuthChurnTokens:              {int(pol.get('auth_churn_tokens', 4))},",
+        f"\tAuthChurnWindowSeconds:       {int(pol.get('auth_churn_window_seconds', 30))},",
+        f"\tAuthChurnScoreBonus:          {int(pol.get('auth_churn_score_bonus', 65))},",
         f"\tProgrammaticClientUARegex:    {json.dumps(pol['programmatic_client_ua_regex'])},",
         f"\tProgrammaticClientScoreBonus: {int(pol['programmatic_client_score_bonus'])},",
         "\tJA4WatchHashes: []string{",
@@ -590,6 +608,10 @@ NGINX_COMBINED_RE = re.compile(
 
 URL_HOST_PARAM_RE = re.compile(
     r"(?:url|cb|callback|target|webhook|dest|redirect|uri|host|feed|endpoint)=([^&\s]+)",
+    re.IGNORECASE,
+)
+JSON_URL_HOST_PARAM_RE = re.compile(
+    r'"(?:url|cb|callback|target|webhook|dest|redirect|uri|host|feed|endpoint)"\s*:\s*"(https?://[^"\s]+)"',
     re.IGNORECASE,
 )
 
@@ -734,19 +756,96 @@ def parse_nginx_log_file(log_path: pathlib.Path) -> list[dict[str, Any]]:
     return events
 
 
+def parse_har_file(har_path: pathlib.Path, default_ip: str = "198.51.100.1") -> list[dict[str, Any]]:
+    """Parse a HAR 1.2 JSON export (e.g. from ARTEX GET /api/traffic/export/har) into miner events."""
+    events: list[dict[str, Any]] = []
+    try:
+        doc = json.loads(har_path.read_text(encoding="utf-8", errors="replace"))
+    except Exception as exc:
+        raise ValidationError(f"Failed to parse HAR JSON {har_path}: {exc}") from exc
+    if not isinstance(doc, dict) or not isinstance(doc.get("log"), dict):
+        raise ValidationError(f"Invalid HAR 1.2 file {har_path}: missing 'log' object")
+    entries = doc["log"].get("entries")
+    if not isinstance(entries, list):
+        return events
+
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        req = entry.get("request") or {}
+        resp = entry.get("response") or {}
+        raw_url = str(req.get("url") or "").strip()
+        if not raw_url:
+            continue
+        parsed = urllib.parse.urlsplit(raw_url)
+        uri = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+        method = str(req.get("method") or "GET").upper()
+        try:
+            status = int(resp.get("status", 200))
+        except Exception:
+            status = 200
+
+        hdrs: dict[str, str] = {}
+        for h in req.get("headers") or []:
+            if isinstance(h, dict) and h.get("name"):
+                hdrs[str(h["name"]).lower()] = str(h.get("value") or "")
+        ua = hdrs.get("user-agent", "")
+        xff = hdrs.get("x-forwarded-for", "").split(",")[0].strip()
+        client_ip = xff or hdrs.get("x-real-ip", "").strip() or str(entry.get("_clientIP") or "").strip() or default_ip
+
+        ts = 0.0
+        raw_ts = str(entry.get("startedDateTime") or "").strip()
+        if raw_ts:
+            try:
+                ts = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                ts = 0.0
+
+        body = ""
+        post_data = req.get("postData")
+        if isinstance(post_data, dict):
+            raw_text = str(post_data.get("text") or "")
+            if raw_text:
+                if str(post_data.get("encoding") or "").lower() == "base64":
+                    try:
+                        body = base64.b64decode(raw_text, validate=False)[:16384].decode("utf-8", errors="replace")
+                    except Exception:
+                        body = ""
+                else:
+                    body = raw_text[:16384]
+
+        target_host = (parsed.hostname or hdrs.get("host", "").split(":", 1)[0] or "").lower()
+        events.append(
+            {
+                "ts": ts,
+                "ip": client_ip,
+                "method": method,
+                "uri": uri,
+                "status": status,
+                "ua": ua,
+                "body": body,
+                "target_host": target_host,
+                "source": f"har:{har_path.name}",
+            }
+        )
+    return events
+
+
 def mine_telemetry_and_propose_signatures(
     feed: dict[str, Any],
     log_paths: list[pathlib.Path],
     pcap_paths: list[pathlib.Path],
+    har_paths: list[pathlib.Path] | None = None,
     min_probe_hits: int = 3,
     min_distinct_ips: int = 1,
 ) -> dict[str, Any]:
     """
-    Analyzes ingested Nginx logs and PCAP HTTP payloads against existing `feed.json` rules,
-    clusters unblocked suspicious activity across 3 detectors:
-      1. Novel OAST / SSRF callback domains in URL/query parameters
+    Analyzes ingested Nginx logs, PCAP HTTP payloads, and HAR 1.2 exports against existing `feed.json` rules,
+    clusters unblocked suspicious activity across 3 signature detectors + behavioral race/OODA detectors:
+      1. Novel OAST / SSRF callback domains in URL/query parameters or request bodies
       2. Repeated high-4xx recon probe paths (dotfiles, agent manifests, debug/config endpoints)
-      3. Suspicious automated/agent User-Agents exhibiting >=85% 4xx error rates across >=5 probes
+      3. Suspicious automated/agent User-Agents exhibiting >=85% 4xx error rates across >=min_probe_hits probes
+      4. Synchronized state-mutating race bursts (>=4 POST/PUT/PATCH/DELETE to the same path within 2s)
     Every auto-proposed signature is immediately verified against `PROTECTED_BENIGN_PATHS` and the 25ms ReDoS gate!
     """
     existing_compiled = [re.compile(s["pattern"], re.IGNORECASE) for s in feed["signatures"]]
@@ -758,6 +857,8 @@ def mine_telemetry_and_propose_signatures(
         all_events.extend(parse_nginx_log_file(lp))
     for pp in pcap_paths:
         all_events.extend(parse_pcap_http_requests(pp))
+    for hp in (har_paths or []):
+        all_events.extend(parse_har_file(hp))
 
     already_caught = 0
     unblocked_events: list[dict[str, Any]] = []
@@ -770,8 +871,10 @@ def mine_telemetry_and_propose_signatures(
         if low_path in exempt_exact or any(low_path.startswith(p) for p in exempt_prefixes):
             continue
         full_unquoted = urllib.parse.unquote(ev["uri"])
+        body_text = str(ev.get("body") or "")
+        inspect_full = f"{full_unquoted}\n{body_text}" if body_text else full_unquoted
         if any(
-            rx.search(ev["ua"] if sig["target"] == "user_agent" else (path_only if sig["target"] == "uri" else full_unquoted))
+            rx.search(ev["ua"] if sig["target"] == "user_agent" else (path_only if sig["target"] == "uri" else inspect_full))
             for sig, rx in zip(feed["signatures"], existing_compiled)
             if sig["action"] in ("ban", "canary", "decoy_proxy")
         ):
@@ -785,6 +888,7 @@ def mine_telemetry_and_propose_signatures(
     probe_paths: dict[str, list[str]] = collections.defaultdict(list)
     ua_stats: dict[str, dict[str, int]] = collections.defaultdict(lambda: {"total": 0, "err4xx": 0})
     bucket_4xx: dict[str, int] = collections.defaultdict(int)
+    mutation_timestamps: dict[tuple[str, str, str], list[float]] = collections.defaultdict(list)
 
     for ev in unblocked_events:
         fam, norm_target = normalize_ban_target(ev["ip"])
@@ -793,6 +897,12 @@ def mine_telemetry_and_propose_signatures(
         ua = ev["ua"].strip()
         dec_uri = urllib.parse.unquote(ev["uri"])
         path_only = dec_uri.split("?", 1)[0]
+        body_text = str(ev.get("body") or "")
+        method = str(ev.get("method") or "GET").upper()
+        ts_val = float(ev.get("ts") or 0)
+
+        if method in ("POST", "PUT", "PATCH", "DELETE") and ts_val > 0:
+            mutation_timestamps[(bucket, method, path_only)].append(ts_val)
 
         if 400 <= status < 500:
             bucket_4xx[bucket] += 1
@@ -804,20 +914,36 @@ def mine_telemetry_and_propose_signatures(
             if 400 <= status < 500:
                 ua_stats[ua]["err4xx"] += 1
 
-        # Extract potential novel OAST / SSRF callback domains
-        for raw_val in URL_HOST_PARAM_RE.findall(dec_uri):
-            candidate = raw_val
-            if "://" in candidate:
-                parsed = urllib.parse.urlparse(candidate)
-                host = (parsed.hostname or "").lower()
-            else:
-                host = candidate.split("/", 1)[0].split(":", 1)[0].lower()
-            if "." in host and host not in KNOWN_SAFE_WEBHOOK_HOSTS and not host.endswith(".sperixlabs.org"):
-                parts = host.split(".")
-                reg_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
-                if reg_domain not in KNOWN_SAFE_WEBHOOK_HOSTS and re.fullmatch(r"[a-z0-9.-]{4,64}", reg_domain):
-                    callback_hosts[reg_domain].add(bucket)
-                    callback_samples[reg_domain] = ev["uri"]
+        # Extract potential novel OAST / SSRF callback domains from both URI and bounded request body
+        ev_target_host = str(ev.get("target_host") or "").lower().strip()
+        ev_target_reg = ""
+        if "." in ev_target_host:
+            tparts = ev_target_host.split(".")
+            ev_target_reg = ".".join(tparts[-2:]) if len(tparts) >= 2 else ev_target_host
+
+        scan_sources = [dec_uri]
+        if body_text:
+            scan_sources.append(urllib.parse.unquote(body_text))
+        for src_text in scan_sources:
+            candidates = list(URL_HOST_PARAM_RE.findall(src_text))
+            candidates.extend(JSON_URL_HOST_PARAM_RE.findall(src_text))
+            for raw_val in candidates:
+                candidate = raw_val
+                if "://" in candidate:
+                    parsed = urllib.parse.urlparse(candidate)
+                    host = (parsed.hostname or "").lower()
+                else:
+                    host = candidate.split("/", 1)[0].split(":", 1)[0].lower()
+                if ev_target_host and (host == ev_target_host or host.endswith("." + ev_target_host)):
+                    continue
+                if "." in host and host not in KNOWN_SAFE_WEBHOOK_HOSTS and not host.endswith(".sperixlabs.org"):
+                    parts = host.split(".")
+                    reg_domain = ".".join(parts[-2:]) if len(parts) >= 2 else host
+                    if ev_target_reg and reg_domain == ev_target_reg:
+                        continue
+                    if reg_domain not in KNOWN_SAFE_WEBHOOK_HOSTS and re.fullmatch(r"[a-z0-9.-]{4,64}", reg_domain):
+                        callback_hosts[reg_domain].add(bucket)
+                        callback_samples[reg_domain] = raw_val if "://" in raw_val else ev["uri"]
 
     proposals: list[dict[str, Any]] = []
     seq = len(feed["signatures"]) + 101
@@ -933,11 +1059,36 @@ def mine_telemetry_and_propose_signatures(
         if cnt >= int(feed["behavioral_policy"]["ooda_burst_4xx_count"])
     ]
 
+    # 4. Detect synchronized sub-second / 2s mutation race bursts (e.g. ARTEX wire/race.go H1 last-byte / H2 single-packet)
+    race_suspects: list[dict[str, Any]] = []
+    for (bucket, method, path_only), stamps in sorted(mutation_timestamps.items()):
+        if len(stamps) < 4:
+            continue
+        stamps.sort()
+        max_window_hits = 1
+        left = 0
+        for right, t_r in enumerate(stamps):
+            while t_r - stamps[left] > 2.0:
+                left += 1
+            if right - left + 1 > max_window_hits:
+                max_window_hits = right - left + 1
+        if max_window_hits >= 4:
+            race_suspects.append(
+                {
+                    "bucket": bucket,
+                    "method": method,
+                    "path": path_only,
+                    "max_hits_in_2s": max_window_hits,
+                    "total_mutations": len(stamps),
+                }
+            )
+
     return {
         "events_ingested": len(all_events),
         "events_already_caught_by_active_feed": already_caught,
         "events_unblocked_analyzed": len(unblocked_events),
         "ooda_burst_suspect_buckets": ooda_suspects,
+        "race_burst_suspects": race_suspects,
         "proposed_signatures_count": len(proposals),
         "proposed_signatures": proposals,
     }
@@ -1303,18 +1454,20 @@ def cmd_mine(args: argparse.Namespace) -> int:
 
     log_paths = [pathlib.Path(p).resolve() for p in (args.log or []) if pathlib.Path(p).exists()]
     pcap_paths = [pathlib.Path(p).resolve() for p in (args.pcap or []) if pathlib.Path(p).exists()]
+    har_paths = [pathlib.Path(p).resolve() for p in (args.har or []) if pathlib.Path(p).exists()]
     for pattern in (args.pcap_glob or []):
         for gp in sorted(pathlib.Path("/").glob(pattern.lstrip("/")) if pattern.startswith("/") else pathlib.Path(".").glob(pattern)):
             if gp.is_file():
                 pcap_paths.append(gp.resolve())
 
-    if not log_paths and not pcap_paths:
-        raise ValidationError("No existing --log or --pcap files found to mine.")
+    if not log_paths and not pcap_paths and not har_paths:
+        raise ValidationError("No existing --log, --pcap, or --har files found to mine.")
 
     report = mine_telemetry_and_propose_signatures(
         feed,
         log_paths=log_paths,
         pcap_paths=pcap_paths,
+        har_paths=har_paths,
         min_probe_hits=args.min_hits,
         min_distinct_ips=args.min_ips,
     )
@@ -1493,6 +1646,220 @@ def cmd_update(args: argparse.Namespace, quiet: bool = False) -> int:
     return 0
 
 
+def import_artex_poc_bundle(feed: dict[str, Any], raw_doc: dict[str, Any]) -> dict[str, Any]:
+    """
+    Convert an ARTEX Proof-Carrying PoC bundle (`artex.poc_bundle.v1`, from
+    GET /api/exploration/findings/{id}/poc-bundle?format=json) into staged,
+    ReDoS- and negative-fixture-verified `edge-guard` proposals + regression fixtures.
+    """
+    bundle = raw_doc.get("bundle") if isinstance(raw_doc.get("bundle"), dict) else raw_doc
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("steps"), list):
+        raise ValidationError("Invalid ARTEX PoC bundle JSON: expected 'steps' list (or {'bundle': {'steps': ...}})")
+
+    existing_compiled = [(s, re.compile(s["pattern"], re.IGNORECASE)) for s in feed["signatures"]]
+    exempt_exact = {e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "exact"}
+    exempt_prefixes = [e["pattern"].lower() for e in feed["exempt_paths"] if e["type"] == "prefix"]
+
+    target_origin = str(bundle.get("target_origin") or "")
+    origin_host = (urllib.parse.urlparse(target_origin).hostname or "").lower()
+    origin_reg = ".".join(origin_host.split(".")[-2:]) if "." in origin_host else origin_host
+
+    finding_id = bundle.get("finding_id", "unknown")
+    title = str(bundle.get("title") or f"ARTEX Finding #{finding_id}")
+
+    oast_domains: dict[str, str] = {}
+    novel_paths: list[str] = []
+    novel_uas: list[tuple[str, str]] = []
+    regression_fixtures: list[dict[str, Any]] = []
+    already_caught = 0
+    steps_analyzed = 0
+
+    for step in bundle["steps"]:
+        if not isinstance(step, dict):
+            continue
+        role = str(step.get("role") or "").lower()
+        if role == "baseline":
+            continue
+        steps_analyzed += 1
+        method = str(step.get("method") or "GET").upper()
+        raw_target = str(step.get("raw_target") or step.get("path") or "/")
+        dec_full = urllib.parse.unquote(raw_target)
+        path_only = dec_full.split("?", 1)[0]
+        low_path = path_only.lower()
+        body_text = str(step.get("body_text") or "")
+        ua = ""
+        for h in step.get("headers") or []:
+            if isinstance(h, dict) and str(h.get("name") or "").lower() == "user-agent":
+                ua = str(h.get("value") or "").strip()
+                break
+
+        regression_fixtures.append(
+            {
+                "finding_id": finding_id,
+                "step_index": step.get("index"),
+                "method": method,
+                "uri": raw_target,
+                "ua": ua or "Mozilla/5.0 Chrome/134.0",
+                "has_body": bool(body_text),
+            }
+        )
+
+        if low_path in exempt_exact or any(low_path.startswith(p) for p in exempt_prefixes):
+            continue
+
+        inspect_full = f"{dec_full}\n{body_text}" if body_text else dec_full
+        if any(
+            rx.search(ua if sig["target"] == "user_agent" else (path_only if sig["target"] == "uri" else inspect_full))
+            for sig, rx in existing_compiled
+            if sig["action"] in ("ban", "canary", "decoy_proxy")
+        ):
+            already_caught += 1
+            continue
+
+        # 1. Extract novel OAST/SSRF domains from URL + body (excluding target_origin itself)
+        step_host = str(step.get("host") or "").lower() or origin_host
+        step_reg = ".".join(step_host.split(".")[-2:]) if "." in step_host else origin_reg
+        for src in (dec_full, urllib.parse.unquote(body_text)):
+            if not src:
+                continue
+            cands = list(URL_HOST_PARAM_RE.findall(src)) + list(JSON_URL_HOST_PARAM_RE.findall(src))
+            for raw_val in cands:
+                parsed = urllib.parse.urlparse(raw_val) if "://" in raw_val else None
+                host = (parsed.hostname or "").lower() if parsed else raw_val.split("/", 1)[0].split(":", 1)[0].lower()
+                if not host or "." not in host:
+                    continue
+                if step_host and (host == step_host or host.endswith("." + step_host)):
+                    continue
+                reg = ".".join(host.split(".")[-2:])
+                if (step_reg and reg == step_reg) or host in KNOWN_SAFE_WEBHOOK_HOSTS or reg in KNOWN_SAFE_WEBHOOK_HOSTS:
+                    continue
+                if re.fullmatch(r"[a-z0-9.-]{4,64}", reg):
+                    oast_domains[reg] = raw_val if "://" in raw_val else raw_target
+
+        # 2. Extract suspicious unblocked proof paths (never touch PROTECTED_BENIGN_PATHS)
+        suspicious_kw = (".", "admin", "debug", "config", "secret", "token", "key", "backup", "dump", "internal", "private", "console", "shell", "actuator", "mcp", "agent")
+        if path_only not in PROTECTED_BENIGN_PATHS and any(k in low_path for k in suspicious_kw):
+            if re.fullmatch(r"/[A-Za-z0-9._/-]{2,80}", path_only) and path_only not in novel_paths:
+                novel_paths.append(path_only)
+
+        # 3. Extract non-generic custom UAs
+        if ua and not any(g in ua.lower() for g in GENERIC_UA_SUBSTRINGS):
+            tok_m = re.match(r"^([A-Za-z0-9_-]{4,32})/", ua)
+            if tok_m and not any(t == tok_m.group(1) for t, _ in novel_uas):
+                novel_uas.append((tok_m.group(1), ua))
+
+    proposals: list[dict[str, Any]] = []
+    seq = len(feed["signatures"]) + 301
+
+    for dom, sample in sorted(oast_domains.items()):
+        sid = f"EG-POC-OAST-{seq}"
+        seq += 1
+        pat = rf"(?:\b(?:[a-z0-9-]+\.)?{re.escape(dom)}\b)"
+        pos = [sample]
+        neg = list(PROTECTED_BENIGN_PATHS[:4]) + ["/api/v1/webhook?provider=slack-enterprise"]
+        check_regex_safety(sid, pat, pos, neg)
+        proposals.append(
+            {
+                "id": sid,
+                "legacy_label": "poc_oast_callback",
+                "category": "poc_oast_domain",
+                "target": "full_request",
+                "match_type": "regex_ci",
+                "pattern": pat,
+                "weight": 100,
+                "action": "ban",
+                "tools_covered": ["ARTEX PoC Bundle"],
+                "rationale": f"Derived from ARTEX PoC bundle #{finding_id} ({title}): external callback domain '{dom}'.",
+                "positive_fixtures": pos,
+                "negative_fixtures": neg,
+            }
+        )
+
+    if novel_paths:
+        sid = f"EG-POC-URI-{seq}"
+        seq += 1
+        alts = "|".join(re.escape(p.lstrip("/")) for p in novel_paths[:15])
+        pat = rf"^/(?:{alts})(?:/|\?|$)"
+        pos = novel_paths[:15]
+        neg = list(PROTECTED_BENIGN_PATHS)
+        check_regex_safety(sid, pat, pos, neg)
+        proposals.append(
+            {
+                "id": sid,
+                "legacy_label": "poc_recon_path",
+                "category": "poc_recon_path",
+                "target": "uri",
+                "match_type": "regex_ci",
+                "pattern": pat,
+                "weight": 45,
+                "action": "score",
+                "tools_covered": ["ARTEX PoC Bundle"],
+                "rationale": f"Derived from ARTEX PoC bundle #{finding_id} ({title}): staged weighted score rule for proof path(s).",
+                "positive_fixtures": pos,
+                "negative_fixtures": neg[:6],
+            }
+        )
+
+    if novel_uas:
+        sid = f"EG-POC-UA-{seq}"
+        seq += 1
+        alts = "|".join(re.escape(tok) + "/" for tok, _ in novel_uas[:10])
+        pat = rf"(?:{alts})"
+        pos = [full for _, full in novel_uas[:10]]
+        neg = ["Mozilla/5.0 Chrome/134.0.0.0", "curl/8.11.0", "python-httpx/0.28.1"]
+        check_regex_safety(sid, pat, pos, neg)
+        proposals.append(
+            {
+                "id": sid,
+                "legacy_label": "poc_agent_ua",
+                "category": "poc_agent_ua",
+                "target": "user_agent",
+                "match_type": "regex_ci",
+                "pattern": pat,
+                "weight": 50,
+                "action": "score",
+                "tools_covered": ["ARTEX PoC Bundle"],
+                "rationale": f"Derived from ARTEX PoC bundle #{finding_id} ({title}): custom proof-step User-Agent(s).",
+                "positive_fixtures": pos,
+                "negative_fixtures": neg,
+            }
+        )
+
+    return {
+        "source": "ARTEX PoC Bundle (artex.poc_bundle.v1)",
+        "finding_id": finding_id,
+        "title": title,
+        "completeness": bundle.get("completeness", ""),
+        "mode": "stage_only",
+        "steps_analyzed": steps_analyzed,
+        "steps_already_caught": already_caught,
+        "proposed_signatures_count": len(proposals),
+        "proposed_signatures": proposals,
+        "regression_fixtures": regression_fixtures,
+    }
+
+
+def cmd_import_poc_bundle(args: argparse.Namespace) -> int:
+    feed_path = pathlib.Path(args.feed).resolve()
+    manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else DEFAULT_MANIFEST
+    feed = load_and_verify_feed(feed_path, manifest_path if manifest_path.exists() else None)
+    bundle_path = pathlib.Path(args.bundle).resolve()
+    if not bundle_path.exists():
+        raise ValidationError(f"PoC bundle file not found: {bundle_path}")
+    try:
+        raw_doc = json.loads(bundle_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise ValidationError(f"Failed to parse PoC bundle JSON {bundle_path}: {exc}") from exc
+    report = import_artex_poc_bundle(feed, raw_doc)
+    if args.out_proposals:
+        out_p = pathlib.Path(args.out_proposals).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        report["staged_proposals_file"] = str(out_p)
+    print(json.dumps(report, indent=2))
+    return 0
+
+
 def cmd_import_threatdefence(args: argparse.Namespace) -> int:
     feed_path = pathlib.Path(args.feed).resolve()
     manifest_path = pathlib.Path(args.manifest).resolve() if args.manifest else DEFAULT_MANIFEST
@@ -1547,12 +1914,13 @@ def build_parser() -> argparse.ArgumentParser:
         )
     )
 
-    c_mine = sub.add_parser("mine", help="Ingest Nginx logs and/or PCAP captures to auto-propose verified signatures")
+    c_mine = sub.add_parser("mine", help="Ingest Nginx logs, PCAP captures, and/or HAR 1.2 exports to auto-propose verified signatures")
     c_mine.add_argument("--feed", default=str(DEFAULT_FEED))
     c_mine.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
     c_mine.add_argument("--root", default=str(ROOT))
     c_mine.add_argument("--log", action="append", help="Path to Nginx combined or JSON access log (repeatable)")
     c_mine.add_argument("--pcap", action="append", help="Path to libpcap .pcap packet capture (repeatable)")
+    c_mine.add_argument("--har", action="append", help="Path to HAR 1.2 JSON traffic export, e.g. from ARTEX /api/traffic/export/har (repeatable)")
     c_mine.add_argument("--pcap-glob", action="append", help="Optional glob for rolling tcpdump ring-buffer PCAPs")
     c_mine.add_argument("--min-hits", type=int, default=3, help="Minimum 4xx probe count to propose URI/UA signature")
     c_mine.add_argument("--min-ips", type=int, default=1, help="Minimum distinct IPv4 /32 or IPv6 /64 buckets")
@@ -1589,6 +1957,16 @@ def build_parser() -> argparse.ArgumentParser:
     c_td.add_argument("--max-per-rule", type=int, default=15)
     c_td.add_argument("--out-proposals", default="", help="Write staged proposals JSON (approve later via `edge-guard-ctl approve`)")
     c_td.set_defaults(func=cmd_import_threatdefence)
+
+    c_poc = sub.add_parser(
+        "import-poc-bundle",
+        help="Stage verified signature proposals & regression fixtures from an ARTEX get_finding_poc_bundle JSON export",
+    )
+    c_poc.add_argument("--bundle", required=True, help="Path to ARTEX PoC bundle JSON (artex.poc_bundle.v1)")
+    c_poc.add_argument("--feed", default=str(DEFAULT_FEED))
+    c_poc.add_argument("--manifest", default=str(DEFAULT_MANIFEST))
+    c_poc.add_argument("--out-proposals", default="", help="Write staged proposals JSON (approve later via `edge-guard-ctl approve`)")
+    c_poc.set_defaults(func=cmd_import_poc_bundle)
 
     c_norm = sub.add_parser("normalize-ip", help="Normalize IPv4 (/32) or IPv6 (/64) ban target")
     c_norm.add_argument("ip")
